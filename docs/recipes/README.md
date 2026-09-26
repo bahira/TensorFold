@@ -102,6 +102,14 @@ what each step gained on Kolibri-1 (now Bienenelfe-1).
 module @vcruz305 wrote for the Python engine's CUDA families in [#42](https://github.com/ashhart/TensorFold/pull/42):
 any codebook, any width per tensor, one grouped launch per MoE projection.
 
+On a CPU box (no Mac, no NVIDIA GPU):
+
+- [SuperSpear CPU kernels](spear-cpu.md): AVX-512 champion GELU/SiLU, VNNI int8 GEMV, n-gram drafts.
+
+On a notebook NVIDIA GPU (Triton, no Spark):
+
+- [SuperSpear CUDA kernels](spear-cuda.md): fused SwiGLU vs `F.silu`, tiny GPT-2 / SwiGLU decode.
+
 ## The contract
 
 Drafted output must equal the same engine's serial output. A resumed prompt must equal that prompt served
