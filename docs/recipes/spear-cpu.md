@@ -29,6 +29,42 @@ numpy/OpenBLAS; decode GEMVs go through AVX-512 FMA or VNNI int8.
 Drafts use `SessionNGram` the same way the GPU engines do: a draft is kept only when it equals
 the keyed serial sample, so `drafts=4` writes the same tokens as `drafts=0`.
 
+## Fused SwiGLU (the Qwen/LLaMA/GLM FFN)
+
+The FFN of every modern decoder is `silu(gate)·up`, fused: one pass over the gate, no temporary.
+SPEAR now carries that as a two-variable task (`swiglu_fused`, `ledger/swiglu_fused.json`), so the
+registry documents the fused law instead of leaving us to compose it by hand:
+
+| Slot | Fused formula | ALU/SFU units | What it is |
+| --- | --- | ---: | --- |
+| `exact` | `u·g/(1+e^{-g})` | 27 | quality reference (the law `_bsilu` reproduces) |
+| `alg` | `u·g(0.501 + 0.587g/(0.815+√(1+g²)))` | 24 | `silu_alg` composed with `up` |
+| `fast` | `u·(1.016356·relu(g) − 0.15849)` | **4** | `silu_fast` composed with `up` |
+
+No new kernel: `spear_swiglu_f32(silu_op, …)` already takes the SiLU operating point as its
+selector, so `spear.swiglu(gate, up, silu="silu_fast")` *is* the 4-unit fused kernel.
+
+The `fast` slot is worth a note on how it was found. A local search did not produce it — a Padé
+substitution on `exp` lands at 23 units. It came from *donation*: `fill-fast-slots.ts` now lets any
+task whose subtree has the same shape as a one-variable champion inherit that champion's validated
+fast slot (`swiglu_fused` inherits silu's 3-unit relu slot, giving 4 units after the `u·` factor).
+No new constants, no external baseline — the knowledge was already in the ledger.
+
+Accuracy is the SiLU fast slot's, propagated through an independent `up` draw: MSE **9.0e-3**
+against the exact fused law (fp64, N(0,1) activations), measured **8.9e-3** through the fp32 C
+kernel. `champions.SWIGLU_CHAMPIONS` publishes that number and
+`tests/cpu/test_spear_swiglu.py` fails if it drifts.
+
+Measured on a *different* host (Windows, mingw-w64 gcc -O2, **no AVX-512**, so the scalar path):
+13.66 → 7.49 (`alg`, ×1.8) → 6.29 ns/elem (`fast`, ×2.2). AVX-512 hosts do better — the fused fast
+path is vectorized. Reproduce on this instance with `python -m tensorfold.kernels.spear.v1.bench`,
+which now has a `swiglu` section.
+
+Building `kernels.c` needs a toolchain that exposes C11 `aligned_alloc`. macOS clang and
+Linux gcc do; MinGW-w64 hides it behind `_ISOC11_SOURCE`, and `native.compile_lib()` reports the
+compiler line rather than guessing, so on Windows either export `CC` pointing at clang or add the
+define yourself.
+
 ## Measured on this instance
 
 Host: 2-core Intel Xeon @ 2.60 GHz, AVX-512 F + VNNI, 3.8 GB RAM, **no GPU**. Hugging Face was
