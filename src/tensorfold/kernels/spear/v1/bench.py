@@ -73,6 +73,40 @@ def bench_activations(n: int = 1 << 20) -> list[dict[str, Any]]:
     return rows
 
 
+def bench_swiglu(n: int = 1 << 20) -> list[dict[str, Any]]:
+    """Fused SwiGLU — the FFN activation every Qwen/LLaMA/GLM decode pays for.
+
+    The fused kernel is one pass over the gate with no temporary, so this is the
+    number that matters, not the per-activation SiLU row above.
+    """
+
+    rng = np.random.default_rng(3)
+    gate = rng.normal(0, 1.0, n).astype(np.float32)
+    up = rng.normal(0, 1.0, n).astype(np.float32)
+    ref = C.swiglu_exact(gate, up)
+    rows = []
+    for name, silu, op in (("swiglu_exact", "silu_exact", C.SILU_EXACT),
+                           ("swiglu_alg", "silu_alg", C.SILU_ALG),
+                           ("swiglu_fast", "silu_fast", C.SILU_FAST)):
+        def run(silu: str = silu) -> None:
+            spear.swiglu(gate, up, silu=silu)
+
+        ns = _median_ns(run, inner=10)
+        got = spear.swiglu(gate, up, silu=silu)
+        row = {
+            "op": name, "silu_slot": silu, "n": n,
+            "ns_elem": ns / n,
+            "mse_vs_exact": float(np.mean((got - ref) ** 2)),
+            "max_abs_vs_exact": float(np.max(np.abs(got - ref))),
+        }
+        rows.append(row)
+        print(json.dumps(row), flush=True)
+    ns_exact = rows[0]["ns_elem"]
+    for row in rows[1:]:
+        row["speedup"] = ns_exact / row["ns_elem"]
+    return rows
+
+
 def bench_gemv(n: int = 3072, k: int = 768) -> dict[str, Any]:
     rng = np.random.default_rng(1)
     W = rng.normal(0, 0.02, (n, k)).astype(np.float32)
@@ -255,6 +289,8 @@ def main(argv: list[str] | None = None) -> int:
     }
     print("=== activations ===", flush=True)
     result["activations"] = bench_activations()
+    print("=== fused swiglu ===", flush=True)
+    result["swiglu"] = bench_swiglu()
     print("=== gemv 3072x768 (FFN up) ===", flush=True)
     result["gemv"] = bench_gemv()
     print("=== mlp block 768-3072-768 ===", flush=True)
