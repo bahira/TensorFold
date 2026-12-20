@@ -32,3 +32,6 @@ jobs:
             cat /tmp/benchcpu.txt 2>/dev/null | tail -40
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+# retry run
+
