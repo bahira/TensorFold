@@ -14,15 +14,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install
+      - name: Install deps only (no package build: mlx deps break the wheel)
         run: |
           python -m pip install --upgrade pip
-          pip install --no-deps . 2>&1 | tail -2
+          pip install numpy 2>&1 | tail -1
       - name: CPU features
         run: grep -o -m1 'avx512f' /proc/cpuinfo | head -1 || echo no-avx512
       - name: bench-cpu tiny
         run: |
-          tensorfold bench-cpu --model tiny 2>&1 | tee /tmp/benchcpu.txt | tail -30
+          PYTHONPATH=src python -m tensorfold.cli bench-cpu --model tiny 2>&1 | tee /tmp/benchcpu.txt | tail -30
       - name: Summary
         if: always()
         run: |
