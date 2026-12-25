@@ -1,0 +1,58 @@
+{
+  "suite": "tensorfold-blood-metal4-lease-hardening",
+  "branch": "sync/upstream-blood-hardening",
+  "upstream_base_repo": "ashhart/TensorFold",
+  "upstream_base_sha": "ac3dbd9b2",
+  "verified_code_commit": "6473f4a4edd4a5ff2621cbfd7dca50858b024af2",
+  "preserved_branches": {
+    "origin/main": "28e5c7077f609df9541387b050c6d9b0ff8f330c",
+    "origin/backup-pre-resync": "cde8ac291"
+  },
+  "added_tests": [
+    "zig/src/core/model_check/metal4_lease_model_test.zig",
+    "zig/src/core/prop/metal4_lease_prop_test.zig"
+  ],
+  "wired_into": [
+    "zig/src/core/model_check/root.zig",
+    "zig/src/core/prop/root.zig"
+  ],
+  "local_zig_0_17_0_verification": {
+    "zig_version": "0.17.0",
+    "tarball_sha256_verified": "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026",
+    "zig_fmt_check": "PASS",
+    "test_model_check_host_debug_and_releasesafe": "PASS",
+    "test_prop_host_debug_and_releasesafe": "PASS",
+    "lean_check_touched_files": "0 violations",
+    "evidence_index": "PASS (1623 entries, 0 stale)"
+  },
+  "github_actions": {
+    "zig_fmt": {
+      "run_id": 51811623941,
+      "url": "https://github.com/bahira/TensorFold/actions/runs/51811623941",
+      "status": "completed",
+      "conclusion": "success",
+      "duration": "25s"
+    },
+    "no_gpu": {
+      "run_id": 51811627067,
+      "url": "https://github.com/bahira/TensorFold/actions/runs/51811627067",
+      "snapshot_utc": "2026-12-25T16:25:10Z",
+      "overall_status": "in_progress",
+      "jobs": {
+        "evidence-index": "completed/success",
+        "changes": "completed/success",
+        "comfyui-moss-installer": "completed/success",
+        "benchmark-clients (ubuntu-latest)": "completed/success",
+        "pytest": "completed/success",
+        "release-paths (ubuntu-24.04-arm)": "completed/success",
+        "release-paths (ubuntu-24.04)": "completed/success",
+        "zig (lean_check + cuda_common + utq_asan + pdl + env_names + host_tests_graph)": "in_progress (test-host-a cold build)",
+        "zig-b (host_tests_graph)": "in_progress (test-host-b cold build)",
+        "zig-windows": "in_progress (Windows host suite cold build)",
+        "zig-macos-dev-tools": "completed/cancelled",
+        "release-paths (macos-26)": "completed/cancelled",
+        "benchmark-clients (windows-latest)": "completed/cancelled"
+      }
+    }
+  }
+}
