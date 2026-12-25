@@ -202,7 +202,7 @@ pub const LeaseTracker = struct {
         serial: u64,
     };
 
-    pub fn acquire(self: *LeaseTracker, _: std.mem.Allocator, idx: usize) !?Ticket {
+    pub fn acquire(self: *LeaseTracker, _: std.mem.Allocator, idx: usize) std.mem.Allocator.Error!?Ticket {
         if (self.stage_error or idx >= self.slots.len or self.slots[idx].phase != .free) return null;
         self.epoch_serial += 1;
         self.slots[idx].phase = .active;

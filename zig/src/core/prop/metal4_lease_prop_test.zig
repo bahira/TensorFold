@@ -25,7 +25,7 @@ const Tracker = struct {
     stage_error: bool = false,
     slots: [4]Slot = @splat(.{}),
 
-    fn acquire(self: *Tracker, _: std.mem.Allocator, idx: usize) !?Ticket {
+    fn acquire(self: *Tracker, _: std.mem.Allocator, idx: usize) std.mem.Allocator.Error!?Ticket {
         if (self.stage_error or idx >= self.slots.len or self.slots[idx].phase != .free) return null;
         self.epoch_serial += 1;
         const sl = &self.slots[idx];
@@ -89,7 +89,9 @@ const Campaign = struct {
                 0 => if (try tr.acquire(alloc, idx)) |tk| {
                     live[idx] = tk;
                 },
-                1 => _ = tr.retire(idx),
+                1 => {
+                    _ = tr.retire(idx);
+                },
                 2 => if (live[idx]) |tk| {
                     const sl = tr.slots[idx];
                     const expected_ok = sl.phase == .retired_pending and sl.epoch == tk.epoch and sl.gen == tk.gen and sl.serial == tk.serial;
@@ -99,8 +101,12 @@ const Campaign = struct {
                     // A prior-epoch or prior-generation ticket must never complete a newer lease.
                     try t.expect(!tr.complete(old));
                 },
-                4 => tr.stage_error = true,
-                5 => _ = tr.recoverEpoch(),
+                4 => {
+                    tr.stage_error = true;
+                },
+                5 => {
+                    _ = tr.recoverEpoch();
+                },
                 else => {
                     const was_poisoned = tr.stage_error;
                     const reclaimed = tr.reclaim(idx);
