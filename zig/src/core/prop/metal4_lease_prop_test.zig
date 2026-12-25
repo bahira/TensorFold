@@ -91,10 +91,8 @@ const Campaign = struct {
                 },
                 1 => _ = tr.retire(idx),
                 2 => if (live[idx]) |tk| {
-                    const expected_ok = tr.slots[idx].phase == .retired_pending and
-                        tr.slots[idx].epoch == tk.epoch and
-                        tr.slots[idx].gen == tk.gen and
-                        tr.slots[idx].serial == tk.serial;
+                    const sl = tr.slots[idx];
+                    const expected_ok = sl.phase == .retired_pending and sl.epoch == tk.epoch and sl.gen == tk.gen and sl.serial == tk.serial;
                     try t.expectEqual(expected_ok, tr.complete(tk));
                 },
                 3 => if (stale[idx]) |old| {
