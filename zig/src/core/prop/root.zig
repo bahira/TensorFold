@@ -265,6 +265,7 @@ pub const Runner = struct {
 test {
     _ = @import("kv_codec_prop_test.zig");
     _ = @import("numeric_prop_test.zig");
+    _ = @import("metal4_lease_prop_test.zig");
 }
 
 const t = std.testing;
