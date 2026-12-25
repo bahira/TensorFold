@@ -72,7 +72,7 @@ const Tracker = struct {
 
     fn totalSlots(self: *const Tracker) usize {
         var counts = [4]usize{ 0, 0, 0, 0 };
-        for (self.slots) |sl| counts[@intFromEnum(sl.phase)] += 1;
+        for (self.slots) |sl| counts[@backingInt(sl.phase)] += 1;
         return counts[0] + counts[1] + counts[2] + counts[3];
     }
 };
