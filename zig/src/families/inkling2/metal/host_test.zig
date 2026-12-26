@@ -28,11 +28,14 @@ test {
     _ = @import("dflash2_weights.zig");
     _ = @import("dflash2_kernels.zig");
     _ = @import("dflash2_state.zig");
+    _ = @import("dflash2_state_splice.zig");
     _ = @import("dflash2_probs.zig");
     _ = @import("drafter_snap.zig");
+    _ = @import("snapshot.zig");
     _ = @import("dflash2.zig");
     _ = @import("dflash2_snap_test.zig");
     _ = @import("dflash2_fill_tap_test.zig");
+    _ = @import("dflash2_step_snap_test.zig");
     _ = @import("prefill_feed.zig");
     _ = @import("affine4_ref.zig");
     _ = @import("affine4_pack_test.zig");

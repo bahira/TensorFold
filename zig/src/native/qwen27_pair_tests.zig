@@ -8,7 +8,7 @@ const pair_mod = @import("qwen27_pair.zig");
 const pair_flags = @import("qwen27_pair_flags.zig");
 const slot_mod = @import("qwen27_slots.zig");
 const served = @import("qwen27_served.zig");
-const fabric = @import("fabric");
+const fabric = tf.fabric;
 const Fingerprint = tf.pair_rows.Fingerprint;
 
 test "qwen27 pair: rank 1 refuses a request by name before its backend moves round state" {
@@ -98,6 +98,11 @@ test "qwen27 pair: --drafter runs on a pair: rank 0 drafts, rank 1 replays the t
     cache.drafter = null;
     cache.cache_gib = 8;
     try std.testing.expectError(error.PairNoCache, pair_flags.refuseOptions(true, cache, false, &why));
+    var yarn_pair = pair;
+    yarn_pair.drafter = null;
+    yarn_pair.rope_yarn = 4.0;
+    try std.testing.expectError(error.PairNoRopeYarn, pair_flags.refuseOptions(true, yarn_pair, false, &why));
+    try pair_flags.refuseOptions(false, yarn_pair, false, &why);
     // one Mac keeps every flag: with no pair there is nothing to refuse
     try pair_flags.refuseOptions(false, pair, false, &why);
 }

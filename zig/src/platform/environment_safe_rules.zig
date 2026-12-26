@@ -2,6 +2,7 @@
 const Rule = @import("environment.zig").Rule;
 
 pub const rules = [_]Rule{
+    .{ .name = "TF_KV_COMPRESS_LOSSLESS", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0 keeps raw literals; 1 opts in to lossless bit-exact KV compression in prompt-cache RAM and disk tiers)" },
     .{ .name = "TF_PROMPT_MESSAGE_STARTS_HEAD", .scope = .common, .kind = .u32, .max = 255, .forms = "a whole count from 0 to 255 (unset or blank: 0; earliest eligible starts within the family's message-start cap)" },
     .{ .name = "TF_FLASHNEXT_MESSAGE_STARTS", .scope = .flashnext, .kind = .u32, .max = 255, .forms = "a whole count from 0 to 255 (unset or blank: 4; Flash Next CUDA message-start cap, 0 disables)" },
     .{ .name = "TF_CUDA_PEER_FORCE_HOST", .scope = .cuda, .kind = .flag, .blank_default = false, .trim = "", .forms = "0 or 1 (default 0; 1 disables NCCL P2P and CUDA IPC inboxes; integrity verification remains mandatory)" },
@@ -17,8 +18,11 @@ pub const rules = [_]Rule{
     .{ .name = "TF_CUDA_VMM_SLEEP_WAKE", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 is refused until a server endpoint drives GPU sleep/wake)" },
     .{ .name = "TF_QWEN35_CUDA_TAIL", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (retain an existing Qwen CUDA prompt cut on a single device, default 0)" },
     .{ .name = "TF_QWEN35_CUDA_ANCHOR", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (one aligned suffix checkpoint for a raw Qwen CUDA prompt, default 0)" },
+    .{ .name = "TF_QWEN35_CUDA_FORK_PREFILL", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (share a natural-grid in-flight prompt checkpoint on dense Qwen CUDA; default 0)" },
     .{ .name = "TF_QWEN35_CUDA_INLINE", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (take that checkpoint within one Qwen CUDA prompt pass, default 0)" },
+    .{ .name = "TF_GLM_ROUTED_NAX_WIDE", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 0; 1 routes GLM prompt experts at 5, 6 and 8 bits through the group products)" },
     .{ .name = "TF_LOAD_PREFETCH", .scope = .common, .kind = .size, .max = 16, .blank_default = false, .forms = "a whole reader-thread count from 0 to 16 (unset: the caller's default)" },
+    .{ .name = "TENSORFOLD_ADMISSION_SPF", .scope = .common, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 enables bounded shortest-prefill-first admission)" },
     .{ .name = "TENSORFOLD_PREFILL_SHARE", .scope = .common, .kind = .positive_real, .max = 1, .forms = "a finite share from 0.01 to 1 (unset or exactly empty uses the caller default; startup enforces the lower bound)" },
     .{ .name = "TENSORFOLD_PREFILL_BUDGET", .scope = .common, .kind = .u32, .trim = " \t", .first_digit = true, .forms = "a whole row budget from 0 to 4294967295 (0 disables the budget)" },
     .{ .name = "TENSORFOLD_PREFILL_BETWEEN", .scope = .common, .kind = .u32, .trim = " \t", .first_digit = true, .forms = "a whole row bound from 0 to 4294967295 for a long prompt's own chunks a visit beside decoders (0: one chunk)" },
@@ -58,6 +62,7 @@ pub const rules = [_]Rule{
     .{ .name = "TF_HY4_COPIES", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (verified root/context copy drafting on Hy4-flash CUDA; default follows --no-drafts)" },
     .{ .name = "TF_GEMMA4_CHUNK_SOLO", .scope = .gemma4, .kind = .size, .forms = "a solo prompt pass's rows, a multiple of 512 up to 4096" },
     .{ .name = "TF_GEMMA4_ARGMAX_GRAPH", .scope = .gemma4, .kind = .flag, .forms = "0 or 1 (1 puts a greedy round's argmax in the target graph; default 1)" },
+    .{ .name = "TF_GEMMA4_V_ONLY", .scope = .gemma4, .kind = .flag, .forms = "0 or 1 (1: V-only global pages)" },
     .{ .name = "TF_MINIMAX_Q8_GROUPED", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 groups MiniMax-M3's 8-bit decode experts; default 0)" },
     .{ .name = "TF_THOR_UNION", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; opt-in Thor sm_110 262K sparse block-union pre-pass)" },
     .{ .name = "XPU_A8_BITS", .scope = .xpu, .kind = .bit_width, .forms = "4 or 8" },
@@ -116,14 +121,17 @@ pub const rules = [_]Rule{
     .{ .name = "FZ_VERIFY_OVERLAP", .scope = .flashnext, .kind = .flag, .blank_default = false, .forms = "0 or 1 (0 verifies on a serial encoder; default 1)" },
     .{ .name = "FZ_SETTLE_SYNC", .scope = .flashnext, .kind = .flag, .blank_default = false, .forms = "0 or 1 (set drops the cross-round fence; default unset)" },
     .{ .name = "TF_QWEN4_AGG_PREFILL", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; bounded cross-session aggregate Qwen4 CUDA text prefill up to 8192 tokens)" },
+    .{ .name = "TF_PACKED_PREFILL", .scope = .common, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; plan bounded prefill cohorts on backends with native batch prefill)" },
+    .{ .name = "TF_QWEN4_DFLASH_PRICES_MS", .scope = .cuda, .kind = .dflash_prices, .blank_default = false, .forms = "nine comma-separated positive finite milliseconds without spaces (w1,...,w8,full_block) for lone Qwen4 DFlash2 block 8 (unset disables pricing)" },
     .{ .name = "TF_QWEN4_DFLASH_SHARED_2", .scope = .common, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 drafts a Qwen4 DFlash2 round of exactly two readers in one shared pass of 8 rows, 4 a reader)" },
     .{ .name = "TF_QWEN4_PREFILL_INVARIANT", .scope = .common, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 runs Qwen4 Metal prompt chunks on the per-row kernels so any cut gives the same bits, and sizes wide prompt windows by chip tier)" },
     .{ .name = "TF_QWEN4_TFP6_PREFILL_ROWS", .scope = .metal, .kind = .u32, .only = &.{ 0, 32, 64, 128, 256 }, .blank_default = false, .forms = "0, 32, 64, 128 or 256 (default 0: TFQ Qwen4 Metal prompt passes keep 16 rows; 32-256 widen them; not bit-exact on Metal 4 tensor units)" },
     .{ .name = "TF_QWEN4_SSD_SPARSE_STATE", .scope = .common, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 persists Qwen4 sparse-index state in exact SSD prompt cache images)" },
     .{ .name = "TF_Q4_ROWPAR_QKN", .scope = .common, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 runs Qwen4 Metal 3 QK RMSNorm, RoPE and KV cache staging in one row-parallel dispatch, the same bits)" },
     .{ .name = "TF_QWEN4_METAL_GPU_SAMPLE_VERIFY", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 enables Qwen4 Metal GPU-resident keyed-noise coupled sampled verification for DFlash2)" },
-    .{ .name = "TF_QWEN4_MTP_GPU_CHAIN", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 enables Qwen4 Metal zero-sync 1-CB GPU-resident MTP7 completion kernels)" },
+    .{ .name = "TF_QWEN4_MTP_GPU_CHAIN", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 1; 0 keeps the host MTP path; greedy depth 1..15 uses the zero-sync 1-CB GPU chain)" },
     .{ .name = "TF_QWEN4_QSA_SPLITK_ADAPT", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 enables adaptive exact-BF16 QSA split-K 32/64 on wide Apple Silicon GPUs)" },
+    .{ .name = "TF_QWEN4_FUSED_ROUTER", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 1; 0 keeps the unfused router; 1 fuses the single-TG Qwen4 MoE router, Top-K and shared gate without logits DRAM round-trips)" },
     .{ .name = "TF_QWEN4_Q8_BACKBONE", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 enables on-the-fly group-64 Q8 backbone and lm_head decode/verify projections on Metal; default 0)" },
     .{ .name = "TF_QWEN4_NAX_HC_PAIR", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; reserved for the Qwen4 Metal 4 NAX u8 HC down, inject and up-mix pair, which sums in fixed point and changes bits; nothing reads it yet)" },
     .{ .name = "TF_QWEN4_NAX_OPROJ_HC", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; reserved for Qwen4 o_proj fused with the HC writeback and norm on Metal 4, only with TF_QWEN4_NAX_HC_PAIR=1; changes bits; nothing reads it yet)" },
@@ -141,13 +149,15 @@ pub const rules = [_]Rule{
     .{ .name = "TF_GLM_KEPT_SLOT", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_Q27_PAIR_TRACE", .scope = .metal, .kind = .toggle, .forms = "0, 1, true, false, on or off (any case); set prints the pair trace counters" },
     .{ .name = "TF_Q27_PAIR_TRACE_EVERY", .scope = .metal, .kind = .u64, .trim = " \t", .first_digit = true, .min = 1, .max = 4294967295, .forms = "a whole number of rounds from 1 to 4294967295 between trace flushes" },
-    .{ .name = "TF_QWEN4_METAL_PROJECTION", .scope = .metal, .kind = .word, .words = &.{"scalar"}, .forms = "scalar (default: aligned wide loads at 1-4 rows; main's tiled body otherwise)" },
+    .{ .name = "TF_QWEN4_METAL_PACKED_WIDE", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; share one barrier across eligible one-row Qwen4 wide projections)" },
+    .{ .name = "TF_QWEN4_METAL_PROJECTION", .scope = .metal, .kind = .word, .words = &.{ "scalar", "wide", "auto" }, .forms = "scalar, wide or auto (default: aligned wide loads at 1-4 rows; auto picks wide on Ultra, main's tiled body elsewhere)" },
     .{ .name = "TF_CPU_AARCH64_SME2", .scope = .cpu, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; Ling CPU SME2 contract scaffold, exact portable arithmetic, requires aarch64 Linux SME2/F32 support)" },
     .{ .name = "TF_LING_AVX2", .scope = .cpu, .kind = .flag, .blank_default = false, .forms = "0 or 1 (1: approximate Ling CPU F32 GGUF dots on x86_64 Linux with AVX2/FMA and OS YMM state; selected at setup)" },
     .{ .name = "TF_VULKAN_FINITE_LOGITS_SG", .scope = .common, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0 keeps the finite_logits tree scan; 1 lets a device with compute-stage subgroup basic and arithmetic ops run the subgroup fold)" },
     .{ .name = "TF_VULKAN_GDN_SPLIT_SG", .scope = .common, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0 keeps the gdn_split two-phase tree; 1 lets a device whose 32-lane workgroup runs in one subgroup run the shuffle fold)" },
     .{ .name = "TF_VULKAN_NORM_SUBGROUP", .scope = .common, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0 keeps the ordered tree norms; 1 admits the two-level subgroup fold where the device qualifies)" },
     .{ .name = "TF_FLASHNEXT_HIP_EXL3", .scope = .hip, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0 refuses unqualified EXL3 HIP serving)" },
+    .{ .name = "TF_HIP_ASYNC_PLE", .scope = .hip, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0 keeps inline Flash Next HIP PLE staging; 1 opts into bit-exact double-buffered async PLE gather and H2D upload)" },
     .{ .name = "TF_VERIFY_SINK_AUDIT", .scope = .common, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 fills each verify pool's sink with NaN canaries and hashes live pages around every verify step)" },
     .{ .name = "TF_DFLASH2_PRUNED_VOCAB", .scope = .metal, .kind = .u32, .blank_default = false, .zero_ok = true, .forms = "0 or a positive vocabulary cap (default 0 preserves the legacy draft head)" },
     .{ .name = "TF_X_DECODE_FEEDBACK", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 is refused until a CUDA family decodes through the token feedback ring)" },
@@ -157,7 +167,11 @@ pub const rules = [_]Rule{
     .{ .name = "TF_LING_SME2", .scope = .cpu, .kind = .flag, .forms = "0 or 1 (1: Ling CPU dense-row dots use four-way accumulators on aarch64 SME2 hosts; reduction order differs; needs FEAT_SME2)" },
     .{ .name = "TF_LING_RANK", .scope = .cuda, .kind = .u32, .max = 1, .forms = "0 or 1 (this rank of TF_LING_WORLD)" },
     .{ .name = "TF_LING_WORLD", .scope = .cuda, .kind = .u32, .min = 1, .max = 2, .forms = "1 or 2 (Ling's ranks)" },
-} ++ @import("environment_metal_idle_hold_rules.zig").rules;
+    .{ .name = "TF_MUSE_GLIMMER_CVEC", .scope = .cuda, .kind = .path, .trim = " \t\r\n", .forms = "GGUF v3 control vector path for Muse-Glimmer (unset or blank keeps it off)" },
+    .{ .name = "TF_MUSE_GLIMMER_CVEC_SCALE", .scope = .cuda, .kind = .signed_real, .forms = "finite control-vector scale multiplier (default 1.0)" },
+    .{ .name = "TF_MUSE_GLIMMER_CVEC_LAYERS", .scope = .cuda, .kind = .path, .trim = " \t\r\n", .forms = "inclusive layer range FIRST:LAST for Muse-Glimmer control vector (default 1:51)" },
+    .{ .name = "TF_Q35_DFLASH_DIRECT_ABSORB", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
+} ++ @import("environment_metal_idle_hold_rules.zig").rules ++ @import("environment_diffusion_rules.zig").rules;
 
 pub fn cases(comptime Case: type) @TypeOf(Cases(Case).all) {
     return Cases(Case).all;
@@ -166,6 +180,8 @@ pub fn cases(comptime Case: type) @TypeOf(Cases(Case).all) {
 fn Cases(comptime Case: type) type {
     return struct {
         const all = [_]Case{
+            .{ .name = "TF_KV_COMPRESS_LOSSLESS", .raw = "0", .n = 0 },
+            .{ .name = "TF_KV_COMPRESS_LOSSLESS", .raw = "1", .n = 1 },
             .{ .name = "TF_PROMPT_MESSAGE_STARTS_HEAD", .raw = "0", .n = 0 },
             .{ .name = "TF_PROMPT_MESSAGE_STARTS_HEAD", .raw = "255", .n = 255 },
             .{ .name = "TF_FLASHNEXT_MESSAGE_STARTS", .raw = "0", .n = 0 },
@@ -176,6 +192,9 @@ fn Cases(comptime Case: type) type {
             .{ .name = "TF_LOOP_GUARD_STRICT", .raw = "off", .n = 0 },
             .{ .name = "TF_LBF11", .raw = "0", .n = 0 },
             .{ .name = "TF_LBF11", .raw = "1", .n = 1 },
+            .{ .name = "TF_MUSE_GLIMMER_CVEC", .raw = "/tmp/vec.gguf", .n = 0 },
+            .{ .name = "TF_MUSE_GLIMMER_CVEC_SCALE", .raw = "1.0", .n = @bitCast(@as(f64, 1.0)) },
+            .{ .name = "TF_MUSE_GLIMMER_CVEC_LAYERS", .raw = "1:51", .n = 0 },
         };
     };
 }

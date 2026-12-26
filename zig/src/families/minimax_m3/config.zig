@@ -1,5 +1,7 @@
 //! MiniMax-M3.1-Flash's shape from the release's config.json (text_config): routed or dense MLP, sparse attention.
 const std = @import("std");
+const fields = @import("config_fields");
+const cf = fields.Family(error.BadMiniMaxConfig);
 
 pub const max_layers = 128;
 
@@ -22,6 +24,8 @@ pub const Config = struct {
     shared_intermediate: u32 = 3072,
     experts: u32 = 128,
     topk: u32 = 4,
+    /// --moe-top-k: the served routed width (0 or topk: every pick); selection and norm stay `topk`-wide.
+    moe_topk: u32 = 0,
     routed_scale: f32 = 2.0,
     swiglu_alpha: f32 = 1.702,
     swiglu_limit: f32 = 7.0,
@@ -38,7 +42,7 @@ pub const Config = struct {
     pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Config {
         const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
         defer gpa.free(path);
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
         defer gpa.free(bytes);
         return parse(gpa, bytes);
     }
@@ -57,6 +61,11 @@ pub const Config = struct {
     pub fn blocks(c: *const Config, len: usize) usize {
         return std.math.divCeil(usize, len, c.block) catch unreachable;
     }
+
+    /// Served routed width: `moe_topk` when set, checkpoint `topk` otherwise (Eq. 4, "Watch Your Norms").
+    pub fn served(c: *const Config) usize {
+        return if (c.moe_topk == 0) c.topk else c.moe_topk;
+    }
 };
 
 fn field(o: std.json.ObjectMap, key: []const u8) !std.json.Value {
@@ -66,18 +75,11 @@ fn field(o: std.json.ObjectMap, key: []const u8) !std.json.Value {
     };
 }
 
-fn number(v: std.json.Value) !f64 {
-    return switch (v) {
-        .integer => |i| @floatFromInt(i),
-        .float => |f| f,
-        else => error.BadMiniMaxConfig,
-    };
-}
+const number = cf.float;
 
 fn int(o: std.json.ObjectMap, key: []const u8) !u32 {
-    const v = try field(o, key);
-    if (v != .integer or v.integer <= 0 or v.integer > std.math.maxInt(u32)) return error.BadMiniMaxConfig;
-    return @intCast(v.integer);
+    _ = try field(o, key);
+    return cf.int(u32, o, key, fields.positive_u32);
 }
 
 fn flag(o: std.json.ObjectMap, key: []const u8, want: bool) !void {
@@ -175,7 +177,7 @@ pub fn validate(c: *const Config) error{ UnsupportedMiniMaxAttention, Unsupporte
         c.index_heads != c.kv_heads or c.index_heads != 4 or c.rotary == 0 or c.rotary > c.head_dim or c.rotary % 2 != 0 or c.block != 128 or
         c.topk_blocks == 0 or c.topk_blocks > 32) return error.UnsupportedMiniMaxAttention;
     if (c.hidden == 0 or c.hidden % 1024 != 0 or c.experts == 0 or c.experts % 8 != 0 or c.experts > 256 or c.topk == 0 or c.topk > 8 or
-        c.moe_intermediate % 64 != 0 or c.shared_intermediate % 64 != 0 or c.dense_intermediate % 64 != 0) return error.UnsupportedMiniMaxExperts;
+        c.moe_topk > c.topk or c.moe_intermediate % 64 != 0 or c.shared_intermediate % 64 != 0 or c.dense_intermediate % 64 != 0) return error.UnsupportedMiniMaxExperts;
 }
 
 test "minimax_m3 config: the release's shape, three dense layers, every layer sparse" {
@@ -207,4 +209,17 @@ test "minimax_m3 config: the flat converted form, softmax scores, init blocks, a
         try std.testing.expect(!std.mem.eql(u8, bytes, fixture));
         try std.testing.expectError(x.err, parse(std.testing.allocator, bytes));
     }
+}
+
+test "minimax_m3 config: the served width defaults to the checkpoint's topk and is bounded by it" {
+    var c: Config = .{ .topk = 4 };
+    try std.testing.expectEqual(@as(usize, 4), c.served()); // unset --moe-top-k freezes the checkpoint's width
+    c.moe_topk = 2;
+    try std.testing.expectEqual(@as(usize, 2), c.served());
+    c.moe_topk = c.topk;
+    try std.testing.expectEqual(@as(usize, 4), c.served());
+    c.moe_topk = c.topk + 1;
+    try std.testing.expectError(error.UnsupportedMiniMaxExperts, validate(&c));
+    c.moe_topk = c.topk;
+    try validate(&c);
 }

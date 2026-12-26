@@ -3,6 +3,8 @@ const std = @import("std");
 const mtl = @import("metal");
 const weights = @import("weights.zig");
 const kernels = @import("kernels.zig");
+const exl3 = @import("exl3.zig");
+const exl3_fuse = @import("exl3_fuse.zig");
 const State = @import("state.zig").State;
 const round = @import("round.zig");
 const dflash2 = @import("dflash2.zig");
@@ -28,10 +30,28 @@ pub const Options = struct {
     drafter: ?*const dflash2.Drafter = null,
     /// Optional pre-encoded multimodal (image/video) embeddings to splice into `sc.h` during single-slot prefill.
     vis: ?VisOverride = null,
+    /// Optional EXL3 GPU dispatcher (required whenever `m.has_exl3` is true).
+    exl3_gpu: ?*const exl3.Gpu = null,
 };
 
 inline fn sync(e: mtl.ComputeEncoder) void {
     if (e.dispatchType() == .concurrent) e.barrier();
+}
+
+inline fn denseLinear(
+    ex: ?*const exl3.Gpu,
+    k: *const kernels.Kernels,
+    e: mtl.ComputeEncoder,
+    x: kernels.Ref,
+    lin: weights.Linear,
+    y: kernels.Ref,
+    f32_out: bool,
+    a: kernels.DenseArgs,
+) void {
+    switch (lin) {
+        .bf16 => |w| k.dense(e, x, w, y, f32_out, a),
+        .exl3 => |em| ex.?.encodeExl3(e, em, x, y, f32_out, a),
+    }
 }
 
 pub fn encode(
@@ -81,6 +101,16 @@ pub fn encode(
         if (patched) sync(e);
     }
 
+    // 1c. Fused EXL3 Metal 4 NAX forward path (0-ULP bit-exact with unfused EXL3 path).
+    if (m.has_exl3) {
+        if (opt.exl3_gpu) |ex| if (k.exl3_fuse) |*fp| {
+            if (exl3_fuse.canUseFused(m, ex, rows)) {
+                exl3_fuse.encodeFused(m, k, fp, ex, st, sc, e, opt);
+                return;
+            }
+        };
+    }
+
     // 2. Transformer layers: layer 0 pre-norm (subsequent layers fuse post_norm_add + next pre_norm).
     k.rmsNormGemma(e, sc.ref("h"), m.layers[0].input_norm, sc.ref("x"), .{
         .D = H,
@@ -101,17 +131,26 @@ pub fn encode(
         const ring_mask: u32 = if (is_full) 0 else (st.limits.ring_size - 1);
         const window: u32 = if (is_full) 0 else c.sliding_window;
 
-        // Fused Q, K, V, Gate projections from sc.x (single dispatch for rows <= 32, 128x128 NAX for prefill)
-        k.qkvg(e, sc.ref("x"), lay.q_proj, lay.k_proj, lay.v_proj, lay.gate_proj, sc.ref("q"), sc.ref("k"), sc.ref("v"), sc.ref("g"), .{
-            .K = H,
-            .Q = Q,
-            .KV = KV,
-            .rows = rows,
-        });
+        // Fused Q, K, V, Gate projections from sc.x (BF16 roofline fused kernel vs EXL3 group dispatch)
+        if (!m.has_exl3) {
+            k.qkvg(e, sc.ref("x"), lay.q_proj.bf16, lay.k_proj.bf16, lay.v_proj.bf16, lay.gate_proj.bf16, sc.ref("q"), sc.ref("k"), sc.ref("v"), sc.ref("g"), .{
+                .K = H,
+                .Q = Q,
+                .KV = KV,
+                .rows = rows,
+            });
+        } else {
+            const qkvg = [_]exl3.GroupItem{
+                .{ .lin = lay.q_proj, .y = sc.ref("q"), .n = Q, .y_stride = Q },
+                .{ .lin = lay.k_proj, .y = sc.ref("k"), .n = KV, .y_stride = KV },
+                .{ .lin = lay.v_proj, .y = sc.ref("v"), .n = KV, .y_stride = KV },
+                .{ .lin = lay.gate_proj, .y = sc.ref("g"), .n = Q, .y_stride = Q },
+            };
+            opt.exl3_gpu.?.encodeGroup(k, e, sc.ref("x"), &qkvg, rows, H, H, lay.shared_qkvg_suh);
+        }
         sync(e);
-
         // QK-norm + qk_scale on Q + RoPE (when theta > 0) + KV cache store
-        k.qkNormRopeKv(e, sc.ref("q"), sc.ref("k"), sc.ref("v"), k_cache, v_cache, sc.ref("mrows"), .{
+        const qk_args = kernels.QkRopeArgs{
             .rows = rows,
             .n_heads = c.n_heads,
             .n_kv = c.n_kv,
@@ -121,11 +160,31 @@ pub fn encode(
             .eps = c.rms_norm_eps,
             .qk_scale = c.qk_scale_factor,
             .theta = c.rope_theta[li],
-        });
+        };
+        if (sc.is_tree) {
+            k.treeQkNormRopeKv(e, sc.ref("q"), sc.ref("k"), sc.ref("v"), k_cache, v_cache, sc.ref("tree_meta"), qk_args);
+        } else {
+            k.qkNormRopeKv(e, sc.ref("q"), sc.ref("k"), sc.ref("v"), k_cache, v_cache, sc.ref("mrows"), qk_args);
+        }
         sync(e);
 
-        // Attention + fused sigmoid gate: NAX prefill (>16 rows single-slot), else position-invariant Split-K NAX.
-        if (sc.single_slot and rows > 16) {
+        // Attention + fused sigmoid gate: tree decode, NAX prefill (>16 rows single-slot), or Split-K NAX decode.
+        if (sc.is_tree) {
+            std.debug.assert(rows <= round.logits_rows_max);
+            const splits: u32 = if (is_full) round.max_splits else 4;
+            k.treeAttnDecode(e, sc.ref("q"), k_cache, v_cache, sc.ref("tree_meta"), sc.ref("g"), sc.ref("attn_out"), sc.ref("part_o"), sc.ref("part_m"), sc.ref("part_l"), .{
+                .rows = rows,
+                .n_heads = c.n_heads,
+                .n_kv = c.n_kv,
+                .head_dim = c.head_dim,
+                .kv_stride_slot = kv_stride,
+                .ring_mask = ring_mask,
+                .window = window,
+                .splits = splits,
+                .sm_scale = sm_scale,
+                .base_pos = sc.base_pos,
+            });
+        } else if (sc.single_slot and rows > 16) {
             k.attnPrefill(e, sc.ref("q"), k_cache, v_cache, sc.ref("mrows"), sc.ref("g"), sc.ref("attn_out"), .{
                 .rows = rows,
                 .n_heads = c.n_heads,
@@ -137,7 +196,8 @@ pub fn encode(
                 .splits = 1,
                 .sm_scale = sm_scale,
             });
-        } else if (k.attn_decode_nax_split != null and c.n_heads == c.n_kv * 16 and c.head_dim == 128) {
+        } else if (!m.has_exl3 and k.attn_decode_nax_split != null and c.n_heads == c.n_kv * 16 and c.head_dim == 128) {
+            std.debug.assert(rows <= round.logits_rows_max);
             const splits: u32 = if (is_full) round.max_splits else 8;
             var row_off: usize = 0;
             for (sc.segs[0..sc.seg_count]) |seg| {
@@ -178,6 +238,7 @@ pub fn encode(
                 .sm_scale = sm_scale,
             });
         } else {
+            std.debug.assert(rows <= round.logits_rows_max);
             const splits: u32 = if (is_full) round.max_splits else 4;
             k.attnDecode(
                 e,
@@ -206,7 +267,7 @@ pub fn encode(
         sync(e);
 
         // O projection -> sc.o
-        k.dense(e, sc.ref("attn_out"), lay.o_proj, sc.ref("o"), false, .{ .K = Q, .N = H, .rows = rows, .x_stride = Q, .y_stride = H });
+        denseLinear(opt.exl3_gpu, k, e, sc.ref("attn_out"), lay.o_proj, sc.ref("o"), false, .{ .K = Q, .N = H, .rows = rows, .x_stride = Q, .y_stride = H });
         sync(e);
 
         // Fused post-attention Gemma RMSNorm + residual add into sc.h + pre-FFN Gemma RMSNorm -> sc.x
@@ -223,18 +284,28 @@ pub fn encode(
         });
         sync(e);
 
-        // Fused MLP gate + up + SwiGLU activation -> mlp_act
-        k.gateUpSwiglu(e, sc.ref("x"), lay.mlp_gate, lay.mlp_up, sc.ref("mlp_act"), sc.ref("mlp_gate"), sc.ref("mlp_up"), .{
-            .K = H,
-            .N = I,
-            .rows = rows,
-            .x_stride = H,
-            .y_stride = I,
-        });
+        // MLP gate + up + SwiGLU activation -> mlp_act
+        if (lay.mlp_gate == .bf16 and lay.mlp_up == .bf16) {
+            k.gateUpSwiglu(e, sc.ref("x"), lay.mlp_gate.bf16, lay.mlp_up.bf16, sc.ref("mlp_act"), sc.ref("mlp_gate"), sc.ref("mlp_up"), .{
+                .K = H,
+                .N = I,
+                .rows = rows,
+                .x_stride = H,
+                .y_stride = I,
+            });
+        } else {
+            const gu = [_]exl3.GroupItem{
+                .{ .lin = lay.mlp_gate, .y = sc.ref("mlp_gate"), .n = I, .y_stride = I },
+                .{ .lin = lay.mlp_up, .y = sc.ref("mlp_up"), .n = I, .y_stride = I },
+            };
+            opt.exl3_gpu.?.encodeGroup(k, e, sc.ref("x"), &gu, rows, H, H, lay.shared_gu_suh);
+            sync(e);
+            k.swiglu(e, sc.ref("mlp_gate"), sc.ref("mlp_up"), sc.ref("mlp_act"), rows * I);
+        }
         sync(e);
 
         // MLP down projection -> sc.o
-        k.dense(e, sc.ref("mlp_act"), lay.mlp_down, sc.ref("o"), false, .{ .K = I, .N = H, .rows = rows, .x_stride = I, .y_stride = H });
+        denseLinear(opt.exl3_gpu, k, e, sc.ref("mlp_act"), lay.mlp_down, sc.ref("o"), false, .{ .K = I, .N = H, .rows = rows, .x_stride = I, .y_stride = H });
         sync(e);
 
         // Fused post-FFN Gemma RMSNorm + residual add + optional DFlash-2 tap + next layer input_norm
@@ -300,13 +371,14 @@ pub fn encode(
         });
         sync(e);
     }
+    const lstride = sc.logits_stride;
     if (lrows > 0) {
-        k.dense(e, sc.ref("x"), m.lm_head, sc.ref("logits"), true, .{
+        denseLinear(opt.exl3_gpu, k, e, sc.ref("x"), m.lm_head, sc.ref("logits"), true, .{
             .K = H,
-            .N = c.vocab,
+            .N = m.lmHeadStride(),
             .rows = lrows,
             .x_stride = H,
-            .y_stride = c.vocab,
+            .y_stride = lstride,
         });
     }
     if (opt.drafter) |dr| {
@@ -314,14 +386,25 @@ pub fn encode(
     }
     if (lrows > 0 or opt.drafter != null) sync(e);
     if (lrows > 0) {
-        k.softcapArgmax(e, sc.ref("logits"), sc.ref("tokens"), .{
-            .vocab = c.vocab,
-            .rows = lrows,
-            .out_mult = c.output_multiplier,
-            .softcap = c.final_logit_softcapping,
-        });
+        if (lstride == c.vocab or lrows == 1) {
+            k.softcapArgmax(e, sc.ref("logits"), sc.ref("tokens"), .{
+                .vocab = c.vocab,
+                .rows = lrows,
+                .out_mult = c.output_multiplier,
+                .softcap = c.final_logit_softcapping,
+            });
+        } else {
+            for (0..lrows) |r| {
+                k.softcapArgmax(e, sc.ref("logits").at(r * lstride * 4), sc.ref("tokens").at(r * 4), .{
+                    .vocab = c.vocab,
+                    .rows = 1,
+                    .out_mult = c.output_multiplier,
+                    .softcap = c.final_logit_softcapping,
+                });
+            }
+        }
     }
     if (opt.drafter) |dr| {
-        dr.encodeContextKv(k, e, sc.ref("mrows"), rows);
+        dr.encodeContextKv(k, e, if (sc.is_tree) sc.ref("tree_meta") else sc.ref("mrows"), rows, sc.is_tree);
     }
 }

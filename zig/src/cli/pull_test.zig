@@ -9,7 +9,7 @@ const TestClient = @import("pull_test_client.zig").Client;
 pub const FakeHub = @import("pull_fake_hub.zig").FakeHub;
 const exlr8 = @import("exlr8");
 
-fn testEnv(a: Allocator, endpoint_url: []const u8) !std.process.Environ.Map {
+pub fn testEnv(a: Allocator, endpoint_url: []const u8) !std.process.Environ.Map {
     var env: std.process.Environ.Map = .{ .array_hash_map = .empty, .allocator = a };
     try env.put("HF_ENDPOINT", endpoint_url);
     return env;
@@ -188,6 +188,19 @@ test "pull downloads, verifies, retries a cut body, resumes and refuses a family
     const resumed = try std.Io.Dir.cwd().readFileAlloc(io, weights_link, a, .limited(1 << 20));
     try std.testing.expectEqualSlices(u8, FakeHub.weights_body, resumed);
 
+    // A stop before publishing leaves a complete staged blob. Only verified bytes can skip the GET.
+    const partial = try std.fmt.allocPrint(a, "{s}.incomplete", .{blob_path});
+    const corrupt = try a.dupe(u8, FakeHub.weights_body);
+    corrupt[corrupt.len - 1] ^= 1;
+    for ([_][]const u8{ FakeHub.weights_body, corrupt }, [_]u32{ 2, 3 }) |bytes, expected_gets| {
+        try std.Io.Dir.cwd().deleteFile(io, blob_path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = partial, .data = bytes });
+        try std.testing.expectEqual(@as(u8, 0), try pull.run(a, io, &out3.writer, &err_out.writer, &env, root, "Org/Flash"));
+        try std.testing.expectEqual(expected_gets, fake_hub.weight_requests.load(.monotonic));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, partial, .{}));
+        try std.testing.expectEqualSlices(u8, FakeHub.weights_body, try std.Io.Dir.cwd().readFileAlloc(io, weights_link, a, .limited(1 << 20)));
+    }
+
     // A family Zig cannot serve is refused with the 0.6 line, after the config check only.
     var refused_out: std.Io.Writer.Allocating = .init(a);
     var refused_err: std.Io.Writer.Allocating = .init(a);
@@ -352,11 +365,13 @@ test "security: a hub response cannot write beyond the manifest file size" {
     var client = @import("pull_http.zig").client(a, io);
     defer client.deinit();
     var out: std.Io.Writer.Allocating = .init(a);
-    try std.testing.expectError(error.SizeMismatch, single.downloadRetrying(a, io, &client, .{}, &out.writer, url, dir, .{
+    const overflow_entry: single.Entry = .{
         .path = "overflow.bin",
         .size = 8,
-    }));
-    const partial = try std.fs.path.join(a, &.{ dir, "overflow.bin.incomplete" });
+        .git_sha1 = @splat(0xaa),
+    };
+    try std.testing.expectError(error.SizeMismatch, single.downloadRetrying(a, io, &client, .{}, &out.writer, url, dir, overflow_entry));
+    const partial = try std.fmt.allocPrint(a, "{s}.incomplete", .{try std.fs.path.join(a, &.{ dir, try single.blobName(a, overflow_entry) })});
     const written = single.fileStat(io, partial) catch |err| switch (err) {
         error.FileNotFound => 0,
         else => return err,

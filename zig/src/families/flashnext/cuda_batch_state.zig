@@ -73,10 +73,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const rows_tile: usize = cuda.experts.RowsExperts.tile;
         const plan_small: usize = cuda.grouped.small;
 
-        fn cint(v: usize) c_int {
-            return @intCast(v);
-        }
-
         fn cdiv(a: usize, b: usize) usize {
             return (a + b - 1) / b;
         }
@@ -84,44 +80,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         /// Which rows get the head: the last (a prompt), every row (a verify window or a round), or none.
         pub const Logits = enum { last, all, none };
 
-        /// A read-out's kept tensors (fn_back's HcKept): h, normed, v fp32, up, inject.
-        pub const HcKeep = struct { h: u64 = 0, normed: u64 = 0, v: u64 = 0, up: u64 = 0, inject: u64 = 0 };
-
-        /// A layer's kept tensors, row strides their own widths; 0 leaves one out.
-        pub const LayerKeep = struct {
-            /// DeltaNet: projection rows [rows, proj] and the conv history before the chunk.
-            proj: u64 = 0,
-            hist: u64 = 0,
-            /// The chain's end state goes here, the sequence's own left as before the chunk; 0: in place.
-            state_out: u64 = 0,
-            /// This layer's pending-row log and its control word (fn_late in flashnext_batch.cu); 0: none.
-            log: u64 = 0,
-            log_ctl: u64 = 0,
-            attn_hc: HcKeep = .{},
-            mlp_hc: HcKeep = .{},
-            /// The mixer's and MoE's branches [rows, dims] bf16 as the write-backs add them.
-            mix_branch: u64 = 0,
-            moe_branch: u64 = 0,
-            /// The MoE layer (fn_back's MoeKept): its input [rows, dims] bf16, experts and weights [rows, 11].
-            moe_x: u64 = 0,
-            moe_ids: u64 = 0,
-            moe_wts: u64 = 0,
-            /// Attention (fn_back's AttnKept): q|gate, k and v projections, and o_proj's input, bf16.
-            pq: u64 = 0,
-            pk: u64 = 0,
-            pv: u64 = 0,
-            gated: u64 = 0,
-        };
-
-        /// What a pass keeps: a drafted window's rollback (cuda_mtp.zig), or a trainer's.
-        pub const Keep = struct {
-            layers: [layers_n]LayerKeep = @splat(.{}),
-            mixer: HcKeep = .{},
-            loop: []const Keep = &.{}, // --loop-adapter: each extra pass's core DeltaNet rollback (cuda_loop_draft.zig)
-        };
-
-        /// A sequence of a training pass (Pass.spans): its first row and its rows.
-        pub const Span = struct { at: usize, rows: usize };
+        const keep = @import("cuda_batch_keep.zig").NS(S);
+        pub const HcKeep = keep.HcKeep;
+        pub const LayerKeep = keep.LayerKeep;
+        pub const Keep = keep.Keep;
+        pub const Span = keep.Span;
 
         /// Adds to a layer's fp32 MoE output `out` [rows, dims] before rounding.
         pub const MoeAdd = struct {
@@ -147,6 +110,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             keep: ?*Keep = null,
             streams: u64 = 0, // Device [rows, wide] bf16: rows' streams after last write-back; 0: none.
             taps: Taps = .{}, // target hidden-state taps for an external drafter (e.g. DFlash2); count 0: none
+            stream_rows: @import("core").kv_pool.pieces.Placed = .{}, // pieces: `streams` by row, row 0 is `from`
             /// A training pass's adds to each layer's MoE output, in place of the model's own (Model.pocket).
             moe_add: ?MoeAdd = null,
             /// The rows are prompt tokens (a fill), not a decode or verify window.
@@ -243,6 +207,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         pub const ple_lane_bytes = sizes.ple_lane_bytes;
         pub const ple_lanes_bytes = sizes.ple_lanes_bytes;
         pub const tap_lanes_bytes = sizes.tap_lanes_bytes;
+        pub const allExl3Prompt = sizes.allExl3Prompt;
         const hcPartBytes = sizes.hcPartBytes;
         const partRows = sizes.partRows;
 
@@ -270,6 +235,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             mixed: u64 = 0,
             xsm: u64 = 0,
             proj: u64 = 0,
+            /// The BF16 tail output of a block-FP8 stitched projection: cap x tail_rows bf16; 0: none held.
+            tail: u64 = 0,
+            tail_rows: usize = 0,
             part: u64 = 0,
             rank_input: u64 = 0,
             rank_gather: u64 = 0,
@@ -421,6 +389,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 s.mixed = try s.add(gpa, d, cap * dims * 2);
                 s.xsm = try s.add(gpa, d, cap * (dims / 32) * 4);
                 s.proj = try s.add(gpa, d, cap * proj_row * 2);
+                if (z.tail != 0) {
+                    s.tail = try s.add(gpa, d, cap * z.tail * 2);
+                    s.tail_rows = z.tail;
+                }
                 s.rank_input = try s.add(gpa, d, cap * out_k * 2);
                 s.rank_gather = try s.add(gpa, d, cap * out_k * 2);
                 s.rank_output = try s.add(gpa, d, cap * dims * 2);
@@ -462,8 +434,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 s.shared_up = try s.add(gpa, d, cap * z.shared * 2);
                 s.shared_act = try s.add(gpa, d, cap * z.shared * 2);
                 s.shared_out = try s.add(gpa, d, cap * dims * 4);
-                s.moe_act = try s.add(gpa, d, sizes.moeActBytes(cap, z.slots));
-                if (z.exl3) s.exl3_scratch = try s.add(gpa, d, sizes.exl3Bytes(cap, z.slots));
+                s.moe_act = try s.add(gpa, d, sizes.moeActBytesFor(cap, z.slots, z.exl3_prompt));
+                if (z.exl3) s.exl3_scratch = try s.add(gpa, d, sizes.exl3Bytes(cap, z.slots, z.exl3_prompt));
                 s.y = try s.add(gpa, d, (pairs + sizes.extraMoeRows(z.tp) * z.slots) * dims * 4); // exchange pad rows
                 s.branch = try s.add(gpa, d, cap * dims * 2);
                 s.moe_f32 = try s.add(gpa, d, (cap + sizes.extraMoeRows(z.tp)) * dims * 4);
@@ -543,6 +515,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             mixer: HcW,
             head: Q4,
             screen: ?*const @import("cuda_head_screen.zig").NS(S).Screen = null, // TF_FLASHNEXT_HEAD_SCREEN
+            /// A GPTQ int4 head (cuda_int4_experts.zig); `head` is then empty and the readout runs int4.dense.
+            head_int4: ?@import("cuda").int4.Mat = null,
             ngram: *const ple.Ngram,
             /// The engine's own adds to the MoE outputs: a taught folder's pockets (null: none).
             pocket: ?MoeAdd = null,

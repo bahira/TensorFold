@@ -18,6 +18,7 @@ For agent-assisted contributions, read the [TensorFold contributor skill](SKILL.
 | Nemotron 3.5 Lightning | [MLX](nemotron-3.5.md), [Intel Arc, experimental](xpu-arc.md) |
 | Nemotron 3.5 Parse | [Native HIP OCR, validation and qualification limits](nemotron-parse.md) |
 | Nemotron 3.5 Super VL | [Native CUDA on one or two GB10s, images](nemotron-3.5-super-vl.md) |
+| Nemotron 3.5 Decision | [Native CUDA decisions, the BF16 release, /v1/systemone](nemotron-3.5-decision-cuda.md) |
 | Nemotron 3.5 Transcribe | [Native CUDA on one GB10, the bf16 release, audio input](nemotron-3.5-transcribe.md) |
 | Qwen3.8-27B | [MLX, quantization and CUDA](qwen3.8-27b.md), [two Macs over Thunderbolt](qwen3.8-27b-pair.md) |
 | Qwen3-Embedding | [Native Metal](qwen3-embedding-metal.md), [HIP](qwen3-embedding-hip.md) |
@@ -101,14 +102,6 @@ what each step gained on Kolibri-1 (now Bienenelfe-1).
 [EXL3 weights](exl3.md) and [universal EXL3 experts](exl3-universal-experts.md) describe the shared EXL3
 module @vcruz305 wrote for the Python engine's CUDA families in [#42](https://github.com/ashhart/TensorFold/pull/42):
 any codebook, any width per tensor, one grouped launch per MoE projection.
-
-On a CPU box (no Mac, no NVIDIA GPU):
-
-- [SuperSpear CPU kernels](spear-cpu.md): AVX-512 champion GELU/SiLU, VNNI int8 GEMV, n-gram drafts.
-
-On a notebook NVIDIA GPU (Triton, no Spark):
-
-- [SuperSpear CUDA kernels](spear-cuda.md): fused SwiGLU vs `F.silu`, tiny GPT-2 / SwiGLU decode.
 
 ## The contract
 

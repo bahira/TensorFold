@@ -101,6 +101,7 @@ pub const Scratch = struct {
     plan: [4]Ref = undefined,
     /// the grouped experts' tile table, act_quant codes and scales, down's input halves (tensor units), gate scratch
     xtiles: Ref = undefined,
+    xnax_ind: Ref = undefined,
     xcodes: Ref = undefined,
     xscales: Ref = undefined,
     xdq: Ref = undefined,
@@ -204,6 +205,7 @@ pub const Scratch = struct {
         for (&s.plan, [4]usize{ 12 * P, 4, 4 * P, 4 * P }) |*m, n| m.* = L.take(s, &off, n);
         s.xtiles = L.take(s, &off, xb[0]);
         s.xcodes = L.take(s, &off, xb[1]);
+        s.xnax_ind = s.xcodes;
         s.xscales = L.take(s, &off, xb[2]);
         s.xdq = L.take(s, &off, xb[5]);
         s.moe_scratch = .{ .act_bytes = P * W * 2, .eout_bytes = P * H * 2 };
@@ -333,4 +335,13 @@ test "EXL3 scratch caps preserve shared prompt metadata at 3072 rows and eight p
         try std.testing.expect(!std.mem.eql(u8, saved, bytes[s.eout.off + s.moe_scratch.eout_bytes ..]));
         try std.testing.expect(meta[s.rec.pos] != @as(i32, @intCast(start)));
     }
+}
+
+test "prompt_scratch: 16384-row chunk layout at 1M context stays under 14 GiB" {
+    const c: Config = .{};
+    var s: Scratch = .{ .units = false };
+    const bytes_1m = try s.layout(&c, 16384, 64, 1_048_576);
+    try std.testing.expect(bytes_1m > 10 << 30);
+    try std.testing.expect(bytes_1m < 14 << 30);
+    try std.testing.expectEqual(@as(u32, 16384), s.rows);
 }

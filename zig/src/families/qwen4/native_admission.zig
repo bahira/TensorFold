@@ -3,8 +3,13 @@ const std = @import("std");
 const cfg = @import("config.zig");
 const qsa = @import("cuda_attention.zig");
 pub const Backend = enum { metal, cuda, vulkan };
+/// Flipped to true once the CUDA UTQ serving backend lands; prevents admitting UTQ without an active backend.
+pub const cuda_utq_enabled = false;
+/// The most serving lanes (--parallel) one engine opens.
+pub const max_streams = 128;
 pub fn check(c: *const cfg.Config, backend: Backend, p: *cfg.Problem) !qsa.Geometry {
     if (c.quant.mode == .exl3 and backend != .cuda and backend != .metal) return p.reject("EXL3 backend");
+    if (c.quant.mode == .utq and (!cuda_utq_enabled or backend != .cuda)) return p.reject("UTQ backend");
     if (c.streams < 2 or c.streams > 8) return p.reject("hc_count");
     if (c.hidden == 0 or c.hidden % 256 != 0 or c.hidden > std.math.maxInt(i32) / (128 * c.streams)) return p.reject("hidden_size");
     if (c.key_dim != 128) return p.reject("linear_key_head_dim");
@@ -35,6 +40,7 @@ pub const Options = struct {
     capacity: usize,
     window: usize = serving_window,
     prefill_window: usize = 0,
+    decision_only: bool = false,
     streams: usize = 1,
     budget: u64,
     config_digest: ?[32]u8 = null,
@@ -47,6 +53,8 @@ pub const Options = struct {
     hc_cascade: ?[]const u8 = null,
     hc_cascade_phase_gated: ?bool = null,
     ane_columns: u32 = 0,
+    unmapped: bool = false,
+    expert_cache_bytes: u64 = 0,
 };
 pub fn prefillWindow(o: Options) usize {
     return if (o.prefill_window > 0) @min(o.prefill_window, o.capacity) else o.window;
@@ -78,8 +86,9 @@ pub const Plan = struct {
         const g = try check(c, backend, p);
         if (o.capacity == 0 or o.capacity > c.context or o.capacity > std.math.maxInt(i32)) return p.reject("--context");
         if (o.window == 0 or o.window > 16) return p.reject("--window");
+        if (backend == .cuda and o.prefill_window != 0 and c.quant.mode == .fp8_block) try @import("cuda_prefill.zig").check(c, p);
         if (o.prefill_window > 8192) return p.reject("--window");
-        if (o.streams == 0 or o.streams > 128) return p.reject("--parallel");
+        if (o.streams == 0 or o.streams > max_streams) return p.reject("--parallel");
         const rows = try maxBatchRows(o);
         const call_rows = @min(@max(o.window, prefillWindow(o)), o.capacity);
         // Wide passes keep last-only state and at most one logit row; all-row heads use the verify window.
@@ -103,6 +112,20 @@ pub const Plan = struct {
         return .{ .ane = ane, .rows = rows, .scratch = scratch, .state = state, .last_logits = logits, .auxiliary = auxiliary, .weights = weights, .device = total, .embedding = o.embedding };
     }
 };
+
+/// Device bytes one stream's state and last logits take at `context` tokens; 0 past the model's own context.
+pub fn streamBytes(c: *const cfg.Config, window: usize, context: usize) !u64 {
+    if (context == 0 or context > c.context) return 0;
+    const state = try (try @import("state_layout.zig").Layout.of(c, context)).deviceBytes(window);
+    return std.math.add(u64, state, try std.math.mul(usize, c.vocab, 2));
+}
+
+/// The budget an opened plan leaves for streams: all of it but weights, scratch and the other shared buffers.
+pub fn streamRoom(plan: Plan, o: Options) u64 {
+    const own = std.math.mul(u64, o.streams, plan.state + plan.last_logits) catch return 0;
+    const shared = std.math.add(u64, plan.device -| own, if (o.shared_pool) o.embedding.pinned else 0) catch return 0;
+    return o.budget -| shared;
+}
 
 /// Rows of one forward's temporaries, the rows of each attention call, rows given logits, and the streams it serves.
 pub const ScratchShape = struct { rows: usize, call_rows: usize, logit_rows: usize, streams: usize, capacity: usize };
@@ -153,6 +176,8 @@ pub fn conservativeScratchBytes(c: *const cfg.Config, g: qsa.Geometry, backend: 
         for ([_]usize{ 6, 7, 10, 13, 14, 15, 16, 17 }) |i| scratch = try std.math.add(usize, scratch, try std.math.add(usize, z.bytes[i], 15));
     } else {
         const z = try qsa.sizes(g, call);
+        if (s.call_rows > serving_window and (g.heads > 65535 or g.heads + g.kv + g.index_heads + 1 > 65535 or
+            z.chunks > 65535 or (z.sparse and z.score_stride > 65535 * 64))) return error.Qwen4AttentionShape;
         for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 }) |i| scratch = try std.math.add(usize, scratch, try std.math.add(usize, z.bytes[i], 15));
     }
     return scratch;
@@ -238,4 +263,34 @@ test "Qwen4 input residency: pinned budget and exact device/host breakdown are c
     o.budget += 1;
     _ = try Plan.make(&c, .cuda, 100, o, &p);
     try t.expectEqual(@import("input_embedding.zig").Residency.auto, (Options{ .capacity = 32, .budget = 1 }).embedding_residency);
+}
+
+test {
+    _ = @import("cuda_prefill_test.zig");
+    _ = @import("cuda_prefill_hc_test.zig");
+}
+
+test "Qwen4 stream capacity: a budget of exactly the plan holds its own streams; past the model's context, none" {
+    const t = std.testing;
+    var p: cfg.Problem = .{};
+    var c = try cfg.parse(t.allocator, @embedFile("fixtures/tiny-dense.json"), &p);
+    defer c.deinit();
+    c.hidden = 256;
+    c.key_dim = 128;
+    c.value_dim = 128;
+    c.head_dim = 256;
+    c.index_dim = 128;
+    c.rotary = 64;
+    var options: Options = .{ .capacity = 32, .streams = 3, .budget = std.math.maxInt(u64) };
+    const plan = try Plan.make(&c, .cuda, 12345, options, &p);
+    const one = try streamBytes(&c, options.window, options.capacity);
+    try t.expectEqual(@as(u64, plan.state + plan.last_logits), one);
+    options.budget = plan.device;
+    try t.expectEqual(@as(u64, 3), streamRoom(plan, options) / one);
+    options.budget = plan.device - 1;
+    try t.expectEqual(@as(u64, 2), streamRoom(plan, options) / one);
+    try t.expect(try streamBytes(&c, options.window, c.context) >= one);
+    try t.expectEqual(@as(u64, 0), try streamBytes(&c, options.window, c.context + 1));
+    try t.expectEqual(@as(u64, 0), try streamBytes(&c, options.window, 0));
+    try t.expectEqual(@as(u64, 0), streamRoom(plan, .{ .capacity = 32, .streams = 3, .budget = 0 }));
 }

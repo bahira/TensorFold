@@ -1,6 +1,6 @@
 /// Our Metal sources, compiled into one metallib that executables embed.
 pub const kernels = [_][]const u8{
-    "zig/kernels/metal/runtime_tests.metal",
+    "zig/kernels/metal/core/runtime_tests.metal",
     "zig/kernels/metal/nemotron/expert_rows_aot.metal",
     "zig/kernels/metal/nemotron/add_norm_moe_xs.metal", // for the hand-authored <4096,512,1> (add_norm_moe_xs_bolt) instantiation
 };
@@ -24,20 +24,28 @@ pub const kimi_deps = [_][]const u8{
 
 /// NemoChonk (Mistral 5 Nano) kernels: one metallib, sharing nc_common.h.
 pub const nemochonk_dir = "zig/kernels/metal/nemochonk";
-pub const nemochonk_headers = [_][]const u8{ "nc_common.h", "dense_common.h", "experts_common.h", "gdp_common.h", "lbf11_common.h" };
+pub const nemochonk_headers = [_][]const u8{ "nc_common.h", "dense_common.h", "experts_common.h", "gdp_common.h", "lbf11_common.h", "exl3_common.h" };
 pub const nemochonk_kernels = [_][]const u8{
     "wide_res.metal",
     "wide_res_fast.metal",
     "norms_argmax.metal",
+    "grammar_mask.metal",
     "dense_bf16.metal",
     "dense_bf16_nax.metal",
     "lbf11_pack.metal",
     "lbf11_dense.metal",
     "lbf11_sk.metal",
     "lbf11_nax.metal",
+    "exl3_dense.metal",
+    "exl3_dense_prefill.metal",
+    "exl3_moe_plan.metal",
+    "exl3_moe_dec.metal",
+    "exl3_moe_prefill.metal",
     "experts.metal",
     "experts_nax.metal",
     "experts_nax_dec.metal",
+    "experts_comp.metal",
+    "experts_comp_nax.metal",
     "gdp_dec.metal",
     "gdp_dec8.metal",
     "gdp_round.metal",
@@ -46,10 +54,22 @@ pub const nemochonk_kernels = [_][]const u8{
     "gdp_tree.metal",
     "dsa.metal",
     "dsa_nax.metal",
+    "dsa_long.metal",
     "dsa_tree.metal",
     "dflash2.metal",
     "dflash2_lbf11.metal",
     "vision.metal",
+};
+
+/// GLM-5.4 (glm_loop) kernels: one metallib, sharing gl_common.h.
+pub const glm_loop_dir = "zig/kernels/metal/glm_loop";
+pub const glm_loop_headers = [_][]const u8{"gl_common.h"};
+pub const glm_loop_kernels = [_][]const u8{
+    "gl_ops.metal",
+    "gl_dense.metal",
+    "gl_mla.metal",
+    "gl_vision.metal",
+    "gl_nax.metal",
 };
 
 /// Muse Glimmer 1.5 kernels: one metallib, sharing mg_common.h.
@@ -58,6 +78,7 @@ pub const muse_glimmer_headers = [_][]const u8{"mg_common.h"};
 pub const muse_glimmer_kernels = [_][]const u8{
     "mg_dense.metal",
     "mg_dense_fused.metal",
+    "mg_q4k.metal",
     "mg_ops.metal",
     "mg_attn.metal",
     "mg_attn_nax.metal",
@@ -65,6 +86,8 @@ pub const muse_glimmer_kernels = [_][]const u8{
     "mg_dflash2_attn_nax.metal",
     "mg_dflash2_q8.metal",
     "mg_vision.metal",
+    "mg_exl3_fuse.metal",
+    "mg_tree.metal",
 };
 
 /// Packed Nemotron kernels for compilers refusing uint4b_format (one AOT unit and its templates).

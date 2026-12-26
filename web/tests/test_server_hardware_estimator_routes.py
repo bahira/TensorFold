@@ -270,3 +270,36 @@ def test_hardware_estimator_routes_respect_origin_and_token_security_gates(tmp_p
     assert authed.get("/api/hardware/estimator/presets", headers=hdr).status_code == 200
     assert authed.get("/api/hardware/estimator", params={"preset_id": "rtx-4090-24gb"}, headers=hdr).status_code == 200
     assert authed.post("/api/hardware/estimator", json={"preset_id": "rtx-4090-24gb"}, headers=hdr).status_code == 200
+
+
+def test_hardware_estimator_routes_accept_and_validate_cuda_sm(tmp_path, monkeypatch):
+    client = _app_client(tmp_path, monkeypatch)
+
+    presets = client.get("/api/hardware/estimator/presets")
+    assert presets.status_code == 200
+    assert presets.json()["cuda_release_sms"] == [80, 86, 110, 120, 121]
+
+    get_ok = client.get("/api/hardware/estimator", params={"backend": "cuda", "memory_gb": 48, "cuda_sm": 86})
+    assert get_ok.status_code == 200
+    assert get_ok.json()["hardware"]["cuda_sm"] == 86
+
+    assert client.get("/api/hardware/estimator", params={"preset_id": "rtx-a6000-48gb", "cuda_sm": 86}).status_code == 400
+    assert client.get("/api/hardware/estimator", params={"backend": "metal", "memory_gb": 64, "cuda_sm": 86}).status_code == 400
+
+    post_ok = client.post("/api/hardware/estimator", json={"backend": "cuda", "memory_gb": 48, "cuda_sm": 86})
+    assert post_ok.status_code == 200
+    assert post_ok.json()["hardware"]["cuda_sm"] == 86
+
+    post_bad = client.post("/api/hardware/estimator", json={"backend": "cuda", "memory_gb": 48, "cuda_sm": 69})
+    assert post_bad.status_code == 400
+
+
+def test_estimator_preset_rejects_custom_fields_for_both_methods(tmp_path, monkeypatch):
+    client = _app_client(tmp_path, monkeypatch)
+    url = "/api/hardware/estimator"
+    for preset in ("apple-laptop-16gb", "rtx-a6000-48gb"):
+        for field in ({"cuda_sm": 75}, {"backend": "cuda"}, {"memory_gb": 48}, {"gpu_count": 1}, {"unified_memory": False}):
+            query = {"preset_id": preset, **field}
+            get, post = client.get(url, params=query), client.post(url, json=query)
+            assert get.status_code == post.status_code == 400
+            assert get.json()["detail"] == post.json()["detail"]

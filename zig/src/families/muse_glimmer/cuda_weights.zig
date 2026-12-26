@@ -1,9 +1,13 @@
-//! Muse-Glimmer-1.5-30B CUDA verbatim BF16/FP16 safetensors validator and GPU weight loader.
+//! Muse-Glimmer-1.5-30B CUDA safetensors validator and GPU loader (BF16/FP16, fractional_q4, NVFP4, EXL3).
 const std = @import("std");
 const core = @import("core");
 const cuda = @import("cuda");
 const cfg_mod = @import("cuda_config.zig");
 const layout = @import("cuda_layout.zig");
+const q4k = @import("cuda_q4_kernels.zig");
+const q4_mod = @import("cuda_q4.zig");
+const nv = @import("cuda_nvfp4.zig");
+const exl3_mod = @import("cuda_exl3.zig");
 
 const Config = cfg_mod.Config;
 const Dtype = cfg_mod.Dtype;
@@ -43,11 +47,17 @@ pub const Weights = struct {
     final_norm: u64 = 0,
     lm_head: u64 = 0,
     layers: []LayerWeights = &.{},
+    q4: ?q4_mod.Q4Weights = null,
+    nvfp4: ?nv.Nvfp4Weights = null,
+    exl3: ?exl3_mod.Exl3Weights = null,
     buffers: std.ArrayList(DeviceBuffer) = .empty,
     device_bytes: u64 = 0,
     ignored_vision_tensors: usize = 0,
 
     pub fn deinit(w: *Weights) void {
+        if (w.q4) |*qw| qw.deinit();
+        if (w.nvfp4) |*nw| nw.deinit();
+        if (w.exl3) |*ew| ew.deinit();
         for (w.buffers.items) |*b| b.free();
         w.buffers.deinit(w.gpa);
         if (w.layers.len > 0) w.gpa.free(w.layers);
@@ -86,6 +96,22 @@ pub fn validateCheckpoint(
     vision: bool,
 ) !layout.ManifestSummary {
     if (vision) return error.VisionNotEnabled;
+    if (cfg.quant == .modelopt_nvfp4) return .{
+        .text_tensors = 3 * (2 + 8 * cfg.layers) + (1 + 4 * cfg.layers),
+        .ignored_vision_tensors = try nv.validate(cfg, ck),
+        .text_bytes = try layout.textWeightBytes(cfg),
+    };
+    if (cfg.quant == .fractional_q4) {
+        const ignored = try q4_mod.validateQ4Checkpoint(cfg, ck);
+        return .{
+            .text_tensors = 3 * (2 + 8 * cfg.layers) + (1 + 4 * cfg.layers),
+            .ignored_vision_tensors = ignored,
+            .text_bytes = try layout.textWeightBytes(cfg),
+        };
+    }
+    if (cfg.quant == .exl3) {
+        return exl3_mod.validateExl3Checkpoint(cfg, ck);
+    }
     var entries: std.ArrayList(layout.TensorEntry) = .empty;
     defer entries.deinit(gpa);
     for (ck.files.items) |*f| {
@@ -109,7 +135,7 @@ pub fn validateCheckpoint(
     return layout.validateManifest(gpa, cfg, entries.items, vision);
 }
 
-/// Validate config + safetensors headers and return exact verbatim text weight bytes without GPU allocation.
+/// Validate config + safetensors headers and return exact text weight bytes without GPU allocation.
 pub fn textWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !u64 {
     const cfg = try Config.read(gpa, io, dir);
     var ck = try core.Checkpoint.openModel(gpa, io, dir);
@@ -118,11 +144,25 @@ pub fn textWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !u64
     return summary.text_bytes;
 }
 
-/// Load every verified text tensor verbatim into device memory; vision tensors are ignored when disabled.
+/// Load verbatim BF16/FP16 text weights (keeps original 5-arg API for existing tests).
 pub fn load(
     gpa: std.mem.Allocator,
     io: std.Io,
     d: *const cuda.Driver,
+    dir: []const u8,
+    vision: bool,
+) !Weights {
+    return loadEx(gpa, io, d, null, null, null, dir, vision);
+}
+
+/// Load verbatim BF16/FP16, Meta fractional_q4, ModelOpt NVFP4, or EXL3 text weights.
+pub fn loadEx(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    d: *const cuda.Driver,
+    s_opt: ?cuda.Stream,
+    q4_ops_opt: ?*const q4k.Q4Ops,
+    nv_ops_opt: ?*const nv.Ops,
     dir: []const u8,
     vision: bool,
 ) !Weights {
@@ -138,6 +178,45 @@ pub fn load(
         .ignored_vision_tensors = summary.ignored_vision_tensors,
     };
     errdefer w.deinit();
+
+    if (cfg.quant == .modelopt_nvfp4) {
+        const s = s_opt orelse return error.BuiltWithoutKernels;
+        const ops = nv_ops_opt orelse return error.BuiltWithoutKernels;
+        try nv.checkRecipes(gpa, io, dir, &cfg);
+        w.nvfp4 = try nv.load(gpa, d, s, ops, &cfg, &ck);
+        w.device_bytes = w.nvfp4.?.device_bytes;
+        w.final_norm = w.nvfp4.?.final_norm;
+        if (ck.unused() != 0) return error.UnexpectedTensor;
+        if (w.device_bytes != summary.text_bytes) return error.InvalidShape;
+        ck.release();
+        return w;
+    }
+    if (cfg.quant == .fractional_q4) {
+        const s = s_opt orelse return error.BuiltWithoutKernels;
+        const q4_ops = q4_ops_opt orelse return error.BuiltWithoutKernels;
+        const qw = try q4_mod.load(gpa, d, s, q4_ops, &cfg, &ck);
+        w.q4 = qw;
+        w.device_bytes = qw.device_bytes;
+        w.final_norm = qw.final_norm;
+        if (ck.unused() != 0) return error.UnexpectedTensor;
+        ck.release();
+        return w;
+    }
+    if (cfg.quant == .exl3) {
+        const ew = try exl3_mod.load(gpa, d, &cfg, &ck);
+        w.exl3 = ew;
+        w.device_bytes = ew.device_bytes;
+        w.embed_tokens = ew.embed_tokens;
+        w.final_norm = ew.final_norm;
+        w.lm_head = switch (ew.lm_head) {
+            .bf16 => |ptr| ptr,
+            .exl3 => 0,
+        };
+        if (ck.unused() != 0) return error.UnexpectedTensor;
+        ck.release();
+        return w;
+    }
+
     const st_dt = safetensorsDtype(cfg.dtype);
     const pfx = cfg.tensorPrefix();
     const h = cfg.hidden;

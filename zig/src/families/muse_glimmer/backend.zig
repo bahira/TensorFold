@@ -9,20 +9,15 @@ const State = @import("state.zig").State;
 const round = @import("round.zig");
 const forward = @import("forward.zig");
 const dflash2 = @import("dflash2.zig");
+const dflash2_tree = @import("dflash2_tree.zig");
+const backend_tree = @import("backend_tree.zig");
 const vision = @import("vision.zig");
 const snapshot = @import("snapshot.zig");
+const exl3 = @import("exl3.zig");
+const exl3_dflash = @import("exl3_dflash.zig");
 
 pub const gpu_rows: u32 = 2048;
 pub const window: u32 = 16;
-
-const df_window_ms = [16]f64{ 64.5, 64.6, 64.7, 64.8, 64.9, 65.0, 65.0, 65.1, 65.1, 65.2, 65.2, 65.3, 65.3, 65.4, 65.4, 65.5 };
-const df_window_costs: [16]lanes.config.Cost = blk: {
-    var out: [16]lanes.config.Cost = undefined;
-    for (df_window_ms, 0..) |ms, i| out[i] = .{ .width = @intCast(i + 1), .ms = ms };
-    break :blk out;
-};
-
-const df_prior = [_]f64{ 0.85, 0.80, 0.78, 0.75, 0.72, 0.70, 0.68, 0.65, 0.62, 0.60, 0.58, 0.55, 0.52, 0.50, 0.48 };
 
 pub const Slot = struct {
     stream: ?*lanes.Stream = null,
@@ -31,7 +26,15 @@ pub const Slot = struct {
     start: u32 = 0,
     last_argmax: u32 = 0,
     held_count: u32 = 0,
-    held: [16]u32 = @splat(0),
+    held: [dflash2_tree.max_tree_drafts]u32 = @splat(0),
+    held_parents: [dflash2_tree.max_tree_drafts]i32 = @splat(-1),
+    held_depths: [dflash2_tree.max_tree_drafts]u8 = @splat(0),
+    held_q: [dflash2_tree.max_tree_drafts]f32 = @splat(0),
+    held_probs: [dflash2_tree.max_tree_drafts]f64 = @splat(0),
+    has_tree_probs: bool = false,
+    verified_parents: [dflash2_tree.max_width]i32 = @splat(-1),
+    tree_verified: bool = false,
+    calib: dflash2_tree.Calib = .{},
     vis_rows: ?mtl.Buffer = null,
     vis_spans: []forward.VisSpan = &.{},
     vis_encoded: bool = false,
@@ -45,12 +48,14 @@ pub const Metal = struct {
     device: mtl.Device,
     queue: mtl.Queue,
     k: *const kernels.Kernels,
+    exl3_gpu: ?exl3.Gpu = null,
     state: State,
     scratch: round.Scratch,
     slots: []Slot,
     last: mtl.Buffer,
     resident: ?mtl.ResidencySet,
     values: []f32,
+    pending_commit: ?backend_tree.PendingCommit = null,
     answers: [4096]struct { handle: u64 = 0, token: u32 = 0 } = @splat(.{}),
     next: u64 = 0,
     healthy: std.atomic.Value(bool) = .init(true),
@@ -60,6 +65,22 @@ pub const Metal = struct {
         model: *weights.Model,
         drafter: ?*dflash2.Drafter,
         vision_tower: ?*vision.VisionTower,
+        device: mtl.Device,
+        queue: mtl.Queue,
+        k: *const kernels.Kernels,
+        streams: u32,
+        capacity: u32,
+        source_buffers: []const mtl.Buffer,
+    ) !*Metal {
+        return initWithExl3(a, model, drafter, vision_tower, null, device, queue, k, streams, capacity, source_buffers);
+    }
+
+    pub fn initWithExl3(
+        a: std.mem.Allocator,
+        model: *weights.Model,
+        drafter: ?*dflash2.Drafter,
+        vision_tower: ?*vision.VisionTower,
+        pre_exl3: ?exl3.Gpu,
         device: mtl.Device,
         queue: mtl.Queue,
         k: *const kernels.Kernels,
@@ -78,8 +99,15 @@ pub const Metal = struct {
             .ring_size = ring_size,
         });
         errdefer state.deinit();
-        var scratch = try round.Scratch.init(device, &c, gpu_rows);
+        var scratch = try round.Scratch.initWithStride(device, &c, gpu_rows, model.lmHeadStride());
         errdefer scratch.deinit();
+        var exl3_gpu: ?exl3.Gpu = pre_exl3;
+        errdefer if (exl3_gpu) |*ex| ex.deinit();
+        if (exl3_gpu == null and model.has_exl3) {
+            const mats = try model.collectExl3(a);
+            defer a.free(mats);
+            exl3_gpu = try exl3.Gpu.initForModel(a, device, queue, mats);
+        }
         const slots = try a.alloc(Slot, streams);
         errdefer a.free(slots);
         @memset(slots, .{});
@@ -96,7 +124,9 @@ pub const Metal = struct {
         try state.buffers(&buffers, a);
         try scratch.buffers(&buffers, a);
         try buffers.append(a, last);
+        if (exl3_gpu) |*ex| try ex.appendBuffers(a, &buffers);
         if (drafter) |dr| try dr.buffers(&buffers, a);
+        if (vision_tower) |vt| try vt.buffers(&buffers, a);
 
         const resident = device.residencySet(buffers.items.len) catch null;
         errdefer if (resident) |r| r.deinit();
@@ -115,6 +145,7 @@ pub const Metal = struct {
             .device = device,
             .queue = queue,
             .k = k,
+            .exl3_gpu = exl3_gpu,
             .state = state,
             .scratch = scratch,
             .slots = slots,
@@ -144,6 +175,7 @@ pub const Metal = struct {
             m.queue.removeResidencySet(r);
             r.deinit();
         }
+        if (m.exl3_gpu) |*ex| ex.deinit();
         m.last.deinit();
         m.state.deinit();
         m.scratch.deinit();
@@ -153,34 +185,8 @@ pub const Metal = struct {
     }
 
     pub fn facts(m: *const Metal) lanes.Model {
-        if (m.drafter) |dr| {
-            const B = dr.c.block_size;
-            return .{
-                .exact_width = window,
-                .hidden_rows = true,
-                .batch_rows = gpu_rows,
-                .max_streams = @intCast(m.slots.len),
-                .streams_exact = true,
-                .copy_drafts = true,
-                .mtp = true,
-                .speculate = true,
-                .speculate_early = false,
-                .plain_guard = false,
-                .draft_streams = true,
-                .drafts = B - 1,
-                .mtp_step_ms = 4.4,
-                .window_costs = df_window_costs[0..B],
-                .draft_prior = df_prior[0..@min(B - 1, df_prior.len)],
-            };
-        }
-        return .{
-            .exact_width = window,
-            .hidden_rows = true,
-            .batch_rows = gpu_rows,
-            .max_streams = @intCast(m.slots.len),
-            .streams_exact = true,
-            .copy_drafts = true,
-        };
+        const block: ?u32 = if (m.drafter) |dr| dr.c.block_size else null;
+        return exl3_dflash.modelFacts(block, m.model.has_exl3, @intCast(m.slots.len), window, gpu_rows);
     }
 
     const vtable: be.Backend.VTable = .{
@@ -193,8 +199,10 @@ pub const Metal = struct {
         .queue = queueOne,
         .read = read,
         .verify = verify,
-        .keep = keep,
-        .draft = draftFn,
+        .keep = backend_tree.keepFn,
+        .draft = backend_tree.draftFn,
+        .probabilities = backend_tree.probabilitiesFn,
+        .tree = backend_tree.treeFn,
         .held = heldFn,
         .release = release,
     };
@@ -211,23 +219,27 @@ pub const Metal = struct {
     pub fn fromPtr(ptr: *anyopaque) *Metal {
         return @ptrCast(@alignCast(ptr));
     }
-
     pub fn find(m: *Metal, s: *lanes.Stream) !u32 {
         for (m.slots, 0..) |slot, i| if (slot.stream == s) return @intCast(i);
         return error.UnknownMuseGlimmerStream;
     }
-
     pub fn logits(m: *Metal, slot: u32) []f32 {
         const v = m.model.c.vocab;
         return m.last.slice(f32, m.slots.len * v)[@as(usize, slot) * v ..][0..v];
     }
-
+    pub fn flushPendingCommit(m: *Metal) !void {
+        try backend_tree.flushPendingCommit(m);
+    }
     pub fn acquire(m: *Metal, s: *lanes.Stream) !u32 {
         if (!m.healthy.load(.acquire)) return error.MuseGlimmerEngineFailed;
         if (s.prompt_len > m.state.limits.max_ctx) return error.ContextFull;
         for (m.slots, 0..) |*slot, i| {
             if (slot.stream == null) {
                 const idx: u32 = @intCast(i);
+                const df_grow = if (m.drafter) |dr| idx >= dr.allocated_slots else false;
+                if (idx >= m.state.allocated_slots or df_grow) try backend_tree.flushPendingCommit(m);
+                try m.state.ensureSlot(m.device, idx, m.resident);
+                if (m.drafter) |dr| try dr.ensureSlot(m.device, idx, m.state.streams, m.resident);
                 m.state.reset(idx);
                 slot.* = .{ .stream = s };
                 errdefer slot.* = .{};
@@ -254,12 +266,17 @@ pub const Metal = struct {
         try m.scratch.load(&m.state, segments, ids);
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
+        const rname: []const u8 = if (m.scratch.rows == 1) "decode1" else if (m.scratch.rows <= 16) "verify16" else "prefill";
+        m.queue.roundBegin(rname);
+        defer m.queue.roundEnd();
         const cb = m.queue.commandBufferUnretained();
         const enc = cb.compute(.concurrent);
+        backend_tree.encodePendingCommit(m, enc);
         forward.encode(m.model, m.k, &m.state, &m.scratch, enc, .{
             .logits_rows = logits_rows,
             .drafter = if (update_drafter) m.drafter else null,
             .vis = vis,
+            .exl3_gpu = if (m.exl3_gpu) |*ex| ex else null,
         });
         enc.end();
         cb.commit();
@@ -287,14 +304,12 @@ pub const Metal = struct {
             sl.vis_encoded = true;
             return;
         }
-
         const H: usize = m.model.c.hidden;
         const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
         const rows_buf = try m.device.buffer(@as(usize, total_tokens) * H * 2, opts);
         errdefer rows_buf.deinit();
         const spans = try m.a.alloc(forward.VisSpan, uncached_count);
         errdefer m.a.free(spans);
-
         var row_cursor: u32 = 0;
         var sp_i: usize = 0;
         for (s.images) |img| {
@@ -332,10 +347,14 @@ pub const Metal = struct {
         if (anchor_tok >= m.model.c.vocab) return error.MuseGlimmerTokenOutOfRange;
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
+        m.queue.roundBegin("draft15");
+        defer m.queue.roundEnd();
         const cb = m.queue.commandBufferUnretained();
         const enc = cb.compute(.concurrent);
+        backend_tree.encodePendingCommit(m, enc);
         dr.encodeDraft(
             m.k,
+            if (m.exl3_gpu) |*ex| ex else null,
             enc,
             m.model.embed,
             m.model.lm_head,
@@ -358,7 +377,8 @@ pub const Metal = struct {
 
     pub fn storeLast(m: *Metal, slot: u32, row: usize) void {
         const v = m.model.c.vocab;
-        @memcpy(m.logits(slot), m.scratch.logits.slice(f32, (row + 1) * v)[row * v ..][0..v]);
+        const stride = m.scratch.logits_stride;
+        @memcpy(m.logits(slot), m.scratch.logits.slice(f32, (row + 1) * stride)[row * stride ..][0..v]);
         m.slots[slot].last_argmax = m.scratch.tokens.slice(u32, row + 1)[row];
     }
 
@@ -378,7 +398,7 @@ pub const Metal = struct {
         return id;
     }
 
-    fn draw(m: *Metal, s: *lanes.Stream, logits_f32: []const f32, gpu_argmax: ?u32, pos: u64, mask: []const u32) !u32 {
+    pub fn draw(m: *Metal, s: *lanes.Stream, logits_f32: []const f32, gpu_argmax: ?u32, pos: u64, mask: []const u32) !u32 {
         const is_greedy = (s.sampling == null or s.sampling.?.temperature <= 0);
         if (is_greedy and mask.len == 0) {
             if (gpu_argmax) |tok| return tok;
@@ -480,23 +500,26 @@ pub const Metal = struct {
         return m.answer(try m.draw(s, m.logits(slot), m.slots[slot].last_argmax, pos, &.{}));
     }
 
-    fn read(ptr: *anyopaque, handle: u64) !u32 {
-        const m = fromPtr(ptr);
+    pub fn readHandle(m: *Metal, handle: u64) !u32 {
         const value = m.answers[handle % m.answers.len];
         if (handle == 0 or value.handle != handle) return error.MuseGlimmerStaleDraw;
         return value.token;
     }
 
-    fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
+    fn read(ptr: *anyopaque, handle: u64) !u32 {
+        return fromPtr(ptr).readHandle(handle);
+    }
+    pub fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
         const m = fromPtr(ptr);
         if (windows.len != out.len or windows.len > m.slots.len) return error.MuseGlimmerWindow;
+        if (try backend_tree.tryVerifyBranching(m, ptr, windows, out)) return;
         var segments: [8]round.Segment = undefined;
         var ids: [round.logits_rows_max]u32 = undefined;
         var total: usize = 0;
 
         for (windows, out, 0..) |w, o, i| {
             const n = w.rows();
-            if (n > window or total + n > round.logits_rows_max or o.sampled.len != n or o.drafts.len != n - 1 or w.positions.len != n)
+            if (n > dflash2_tree.max_width or total + n > round.logits_rows_max or o.sampled.len != n or o.drafts.len != n - 1 or w.positions.len != n)
                 return error.MuseGlimmerWindow;
             const slot = try m.find(w.stream);
             if (w.held > m.slots[slot].held_count) return error.MuseGlimmerWindow;
@@ -513,13 +536,15 @@ pub const Metal = struct {
             m.slots[slot].start = m.state.streams[slot].pos;
             m.slots[slot].first = total;
             m.slots[slot].verified = n;
+            m.slots[slot].tree_verified = false;
             total += n;
         }
 
         try m.runTarget(segments[0..windows.len], ids[0..total], @intCast(total), null);
 
         const vocab = m.model.c.vocab;
-        const all_logits = m.scratch.logits.slice(f32, total * vocab);
+        const stride = m.scratch.logits_stride;
+        const all_logits = m.scratch.logits.slice(f32, total * stride);
         const all_toks = m.scratch.tokens.slice(u32, total);
         const words = (vocab + 31) / 32;
 
@@ -528,53 +553,29 @@ pub const Metal = struct {
             const rec = &m.slots[sl];
             if (w.held > 0) @memcpy(o.drafts[0..w.held], rec.held[0..w.held]);
             if (w.tokens.len > 0) @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
-            for (o.sampled, 0..) |*sampled, r| {
-                const row = rec.first + r;
-                const mask = if (w.masks.len >= (r + 1) * words) w.masks[r * words ..][0..words] else &.{};
-                sampled.* = try m.draw(w.stream, all_logits[row * vocab ..][0..vocab], all_toks[row], w.positions[r], mask);
+            const is_greedy = (w.stream.sampling == null or w.stream.sampling.?.temperature <= 0);
+            if (is_greedy and w.masks.len == 0) {
+                @memcpy(o.sampled, all_toks[rec.first..][0..o.sampled.len]);
+            } else {
+                // Lazy prefix sampling (+ last row for forced windows): skips unreached linear tail rows on CPU.
+                @memset(o.sampled, 0);
+                var last_drawn: usize = 0;
+                for (0..o.sampled.len) |r| {
+                    const row = rec.first + r;
+                    const mask = if (w.masks.len >= (r + 1) * words) w.masks[r * words ..][0..words] else &.{};
+                    const picked = try m.draw(w.stream, all_logits[row * stride ..][0..vocab], all_toks[row], w.positions[r], mask);
+                    o.sampled[r] = picked;
+                    last_drawn = r;
+                    if (r + 1 >= o.sampled.len or o.drafts[r] != picked) break;
+                }
+                const tail = o.sampled.len - 1;
+                if (last_drawn < tail and w.held == 0 and w.tokens.len > 0) {
+                    const row = rec.first + tail;
+                    const mask = if (w.masks.len >= (tail + 1) * words) w.masks[tail * words ..][0..words] else &.{};
+                    o.sampled[tail] = try m.draw(w.stream, all_logits[row * stride ..][0..vocab], all_toks[row], w.positions[tail], mask);
+                }
             }
             m.state.streams[sl].pos = rec.start + @as(u32, @intCast(o.sampled.len));
-        }
-    }
-
-    fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) !void {
-        const m = fromPtr(ptr);
-        if (windows.len != paths.len) return error.MuseGlimmerWindow;
-        for (windows, paths) |w, path| {
-            const slot = try m.find(w.stream);
-            if (path.len == 0 or path.len > w.rows() or m.slots[slot].verified != w.rows()) return error.MuseGlimmerWindow;
-            for (path, 0..) |p, i| if (p != i) return error.MuseGlimmerTreeUnsupported;
-        }
-        for (windows, paths) |w, path| {
-            const slot = try m.find(w.stream);
-            m.state.streams[slot].pos = m.slots[slot].start + @as(u32, @intCast(path.len));
-            m.slots[slot].verified = 0;
-        }
-    }
-
-    fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) !void {
-        const m = fromPtr(ptr);
-        const dr = m.drafter orelse {
-            for (requests) |req| {
-                if (req.depth != 0) return error.NoDrafter;
-            }
-            return;
-        };
-        const max_d = dr.c.block_size - 1;
-        for (requests) |req| {
-            const slot = try m.find(req.stream);
-            m.slots[slot].held_count = 0;
-            if (req.depth == 0) continue;
-            const d = @min(req.depth, max_d);
-            const anchor_tok: u32 = if (req.follow.len > 0)
-                req.follow[req.follow.len - 1]
-            else switch (req.first orelse return error.NoFirstToken) {
-                .value => |id| id,
-                .handle => |h| try read(ptr, h),
-            };
-            const pos0: u32 = @intCast(req.position - 1);
-            try m.runDraft(slot, anchor_tok, pos0, m.slots[slot].held[0..d]);
-            m.slots[slot].held_count = d;
         }
     }
 
@@ -589,6 +590,9 @@ pub const Metal = struct {
     fn release(ptr: *anyopaque, s: *lanes.Stream) void {
         const m = fromPtr(ptr);
         const slot = m.find(s) catch return;
+        if (m.pending_commit) |pc| if (pc.slot == slot) {
+            m.pending_commit = null;
+        };
         m.clearSlotVision(slot);
         m.state.reset(slot);
         m.slots[slot] = .{};

@@ -12,8 +12,8 @@ const maxTiles = moe.maxTiles;
 const pickTileBm = moe.pickTileBm;
 const tilesRegionBytes = moe.tilesRegionBytes;
 const tile_bm_mid = moe.tile_bm_mid;
-const tile_bm_prefill = moe.tile_bm_prefill;
 const ergoSplitScratchCapRows = moe.ergoSplitScratchCapRows;
+const xqm = @import("tfq6_moe_xq.zig");
 
 pub fn launchOwnPicks(k: *const base.Kernels, stream: Stream, picks_in: u64, picks_out: u64, total: u32, first: u32, count: u32) !void {
     if (total == 0) return;
@@ -41,7 +41,7 @@ pub fn launchBucketTokens(k: *const base.Kernels, stream: Stream, picks: u64, ti
     try launch_.launch(k.moe_bucket, .{ .grid = .{ .x = 1 }, .block = .{ .x = 256 } }, stream, &a);
 }
 
-pub const ActivationWorkspace = struct { ptr: u64, elements: usize, fp32: bool };
+pub const ActivationWorkspace = struct { ptr: u64, elements: usize, fp32: bool, prompt32: ?moe.tile.Functions = null };
 
 const moe_plan = @import("tfq6_moe_plan.zig");
 pub const smem_gu_dedup_u32 = moe_plan.smem_gu_dedup_u32;
@@ -54,7 +54,7 @@ pub const MoeDispatchKind = moe_plan.MoeDispatchKind;
 pub const MoeDispatchPlan = moe_plan.MoeDispatchPlan;
 pub const planMoeDispatch = moe_plan.planMoeDispatch;
 
-fn launchPrepXA8Pf(
+pub fn launchPrepXA8Pf(
     k: *const base.Kernels,
     stream: Stream,
     l: MoeLayer,
@@ -118,7 +118,8 @@ pub fn launchMoe(
     if (act.ptr == 0) return error.Tfq6ScratchNotReserved;
     const cap_rows = act.elements / (try std.math.mul(usize, top_k, l.inter));
     if (cap_rows == 0) return error.Tfq6ScratchNotReserved;
-    const can_batch = (l.prefers_a8 or rows >= 2) and l.experts <= max_batch_experts and k.moe_batch != null and k.moe_batch_slots >= top_k;
+    const many = rows >= 2 and !l.solo;
+    const can_batch = (l.prefers_a8 or many) and l.experts <= max_batch_experts and k.moe_batch != null and k.moe_batch_slots >= top_k;
     if (l.prefers_a8 and !can_batch) return error.Tfq6ScratchNotReserved;
     const step_cap: usize = if (can_batch) @min(cap_rows, k.moe_batch_slots / top_k) else cap_rows;
     // x moves four elements at a time from each chunk's base (y's rows are whole multiples of 128)
@@ -233,7 +234,7 @@ pub fn launchMoe(
             try launchPrepXA8Pf(k, stream, l, x_off, p_off, gx_i8_ptr, gx_sc_ptr, ux_i8_ptr, ux_sc_ptr, take, top_k, pick_stride, x_stride, in_f32);
             if (dp.kind == .smem_dedup) {
                 const batch_buf = k.moe_batch.?;
-                const tile_bm: u32 = 4;
+                const tile_bm = dp.tile_bm;
                 const mt = try maxTiles(@intCast(take), top_k, l.experts, tile_bm);
                 try launchBucketTokens(k, stream, p_off, batch_buf.ptr, batch_buf.ptr + tiles_off, @intCast(take), top_k, pick_stride, l.experts, tile_bm, mt);
                 {
@@ -322,13 +323,27 @@ pub fn launchMoe(
                 }
             }
         } else if (dp.kind == .batch_a8 or dp.kind == .batch_a16) {
-            const batch_buf = k.moe_batch.?;
             const run_a8 = dp.kind == .batch_a8;
-            const tile_bm: u32 = if (run_a8) tile_bm_prefill else pickTileBm(take, top_k, l.experts);
+            const pairs: u32 = @intCast(take * top_k);
+            const ahead = run_a8 and xqm.fits(k, l, pairs);
+            if (act.prompt32) |f| {
+                const request: moe.tile.Request = .{ .layer = l, .kind = dp.kind, .take = take, .top_k = top_k, .mode = mode, .input_f32 = in_f32, .act_f32 = act.fp32, .output_f32 = out_f32, .ahead = ahead };
+                if (request.use32()) {
+                    try moe.tile.run(k, stream, f, request, x_off, x_stride, p_off, pick_stride, act.ptr, ey_off, out_slot_stride, param0, param1);
+                    done += take;
+                    continue;
+                }
+            }
+            const batch_buf = k.moe_batch.?;
+            const tile_bm = dp.tile_bm;
             const mt = try maxTiles(@intCast(take), top_k, l.experts, tile_bm);
             try launchBucketTokens(k, stream, p_off, batch_buf.ptr, batch_buf.ptr + tiles_off, @intCast(take), top_k, pick_stride, l.experts, tile_bm, mt);
             const gu_fn = if (run_a8) k.moe_gu_a8_batched else if (tile_bm == tile_bm_mid) k.moe_gu_mid_m else k.moe_gu_batched;
             const dn_fn = if (run_a8) k.moe_down_a8_batched else if (tile_bm == tile_bm_mid) k.moe_down_mid_m else k.moe_down_batched;
+            const xq = if (ahead) xqm.regions(k) else xqm.Regions{};
+            if (ahead) {
+                try launchPrepXA8Pf(k, stream, l, x_off, p_off, xq.gate, xq.gate_sc, xq.up, xq.up_sc, take, top_k, pick_stride, x_stride, in_f32);
+            }
             {
                 var a: launch_.Args = .{};
                 a.add(l.words);
@@ -348,8 +363,10 @@ pub fn launchMoe(
                 a.add(param0);
                 a.add(param1);
                 a.add(flags);
+                if (run_a8) for (xq.args()) |v| a.add(v);
                 try launch_.launch(gu_fn, .{ .grid = .{ .x = mt, .y = l.inter >> 7 }, .block = .{ .x = 256 } }, stream, &a);
             }
+            if (ahead) try xqm.launchA8Xq(k, stream, l, act.ptr, act.fp32, p_off, top_k, pick_stride, xq.gate, xq.gate_sc, pairs);
             {
                 var a: launch_.Args = .{};
                 a.add(l.words);
@@ -366,11 +383,22 @@ pub fn launchMoe(
                 a.add(top_k);
                 a.add(out_slot_stride);
                 a.add(flags);
+                if (run_a8) {
+                    a.add(xq.gate);
+                    a.add(xq.gate_sc);
+                }
                 try launch_.launch(dn_fn, .{ .grid = .{ .x = mt, .y = l.dims >> 7 }, .block = .{ .x = 256 } }, stream, &a);
             }
         } else {
             const slots: u32 = @intCast(take * top_k);
-            {
+            // narrow experts fill few SMs: gate and up in their own blocks, the same sums (no change to any bit)
+            const act_elem: usize = if (act.fp32) 4 else 2;
+            const pre_off = std.mem.alignForward(usize, @as(usize, slots) * l.inter * act_elem, 256);
+            const narrow = (l.inter >> 7) * slots < 96 or (l.solo and l.split_gu);
+            const half = narrow and pre_off + @as(usize, slots) * 2 * l.inter * 4 <= act.elements * act_elem;
+            if (half) {
+                try @import("tfq6_moe_group.zig").launchGuHalf(k, stream, l, x_off, p_off, act.ptr, act.ptr + pre_off, slots, top_k, pick_stride, x_stride, mode, param0, param1, flags);
+            } else {
                 var a: launch_.Args = .{};
                 a.add(l.words);
                 a.add(l.scales);

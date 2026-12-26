@@ -11,7 +11,7 @@ Shared helpers that hold the cross-family parts:
 - `zig/src/core/kv_pool.zig`: the core KV page pool, its leases and promises. CUDA's plan for it is in
   `zig/src/native/cuda_kv_pool.zig`, and the page reads in `zig/kernels/cuda/common/kv_pages.cuh`.
 - `zig/src/core/prompt_radix.zig` and `zig/src/core/kv_prompts.zig`: one prompt store over the pool's pages
-  (`TF_KV_SHARE`), with the CUDA adapter in `zig/src/native/cuda_prompt_pages.zig`.
+  (`TF_KV_SHARE`), with the native adapter in `zig/src/native/prompt_pages.zig`.
 - `zig/src/core/kv_ledger.zig`: the admission ledger the lane host checks for every request.
 - `zig/src/core/lane_host.zig` and `zig/src/core/lanes/`: rounds, shared drafts, copy drafts (`context_copy.zig`,
   with the search in `zig/src/core/copy_index.zig`) and `--decode-share`.
@@ -114,11 +114,13 @@ last two hold the families with only a Metal, HIP or scoring backend.
 | 42. Small-row FP8 prompt tile | done [#5244] (opt-in) | no (no NVFP4 prompt) | done [#5244] (opt-in) | no (no NVFP4 prompt) | done [#5244] (opt-in) |
 
 Flash Next Metal's SSD expert forecast, rolling reads and reply-level draft-depth selection are under review
-([#5879], Refs [#3667]); the matched one-stream M6 comparison is in [the draft receipt](receipts/flashnext-ssd-3667/README.md).
+([#5879], Refs [#3667]); the matched one-stream M6 comparison is in the archived draft
+[receipt](receipts/README.md) `flashnext-ssd-3667`.
 This is inference-time SSD read-ahead, separate from row 21's checkpoint load read-ahead.
 
 Flash Next Metal DFlash2 is under evaluation in [#1484](https://github.com/ashhart/TensorFold/issues/1484). The
-[one-stream M6 receipt](receipts/flashnext-metal-dflash2/README.md) has exact greedy output and a missed decode speed gate.
+archived one-stream M6 [receipt](receipts/README.md) `flashnext-metal-dflash2` has exact greedy output and a missed
+decode speed gate.
 
 | 42. Parallel routing | ? | done M[#5506] | ? | ? | ? |
 
@@ -183,7 +185,7 @@ Flash Next Metal DFlash2 is under evaluation in [#1484](https://github.com/ashha
 | 11. Fused proj. | yes | done¹ | done¹ | yes |
 | 12. Add + norm | done M[#822] | done X[#1696] | yes | yes |
 | 13. MoE grouped | done M[#822] | no (dense) | no (dense) | done M[#1836] |
-| 14. CUDA graphs | yes | yes | yes | yes |
+| 14. CUDA graphs | yes | yes | done C (M=1 decode graph, Refs #11417) | yes |
 | 15. MTP | no (no head) | no (no head) | no (no head) | yes |
 | 16. DFlash(2) | yes | yes | yes | yes |
 | 17. DSpark | open [#1394] | yes | [GB10 opt-in](recipes/qwen4-dspark16-cuda.md) | yes |
@@ -212,7 +214,7 @@ Flash Next Metal DFlash2 is under evaluation in [#1484](https://github.com/ashha
 | 40. CPU KDA heads | n/a | n/a | n/a | done CPU, exact independent heads (Refs #1247) |
 | 41. Mapped host embeddings | ? | ? | ? | ? |
 | 42. Optional sampler probability output | ? | ? | ? | ? |
-| 42. Parallel routing | ? | ? | ? | ? |
+| 42. Parallel routing | ? | ? | done¹ M (q4_route, 32 lanes per row) | ? |
 | 43. Small-row FP8 prompt tile | no | done [#5244] (opt-in) | no | no |
 
 q3.5 `qwen3_5` (C, M, H, X), fnext `flashnext` (C, M, H), glm `glm` (C, M), gem4 `gemma4` (C, M, X),
@@ -220,6 +222,17 @@ nemo `nemotron` (C, M, H, X), kol1 `kolibri1` (C), spk25 `spark25` (C, M),
 dory `dory` (C), mm3 `minimax_m3` (C, M), dsv41 `deepseek_v41` (its own CUDA binary, not the release's CUDA server;
 M), lfm2m `lfm2_moe` (C, M), lfm3 `lfm3` (X; C on [#1508]), qwen4 `qwen4` (C, M),
 ling `ling` (host package only, no engine yet; CUDA plan in [#850]).
+
+The Clef-2 BF16 decision benchmark covers the CUDA Qwen4 MoE readout with stacked experts kept in checkpoint
+order; its archived [receipt](receipts/README.md) `clef2-gb10` has a section for each change below. Ordinary
+generation continues to use its existing packed layout. Its attention chunks launch only the positions with keys
+left, the mixer RMS runs a warp per item, and the host tables are prefaulted after binding, all bit for bit. The
+residual inject now runs inside the next mix's normalization, and a decision's slot lease skips zeroing the state it
+never reads, both bit for bit. An opt-in fast tier, outside the exact receipts, runs the routed experts as MXFP8 or
+MXFP4 and full attention as one flash kernel. `TF_CLEF_FAST_DELTA=1` runs the gated delta-net in one launch a layer
+and `TF_CLEF_FAST_MIX=1` each hyper-connection mix in two fused passes. At `--tp 2|4` one record runs on two or four
+GB10s, bit for bit, the fast tier included. With the opt-in `TF_CLEF_FAST_TOKEN_SPLIT=1` the fast tier splits by
+tokens instead, 1.50× on two GB10s and 1.97× on four at 3,357 tokens.
 
 | Optimization | q27 | lfm2 | llama | step5 |
 | --- | --- | --- | --- | --- |
@@ -458,7 +471,8 @@ below; these are estimates for planning a port, not results.
    the BF16 cache, so it is not qualified. A diagnostic receipt on FP4-Local at TP=2 measures 6,960 cache bytes a
    token on each rank against 13,056 (−47%, beside 231 MiB fixed a stream either way), the mean NLL within 0.06%
    teacher-forced and cold prompts 3 to 5% slower
-   ([receipt](receipts/glm-kv-fp8-3a56d4eb/README.md)). DeepSeek-V4.1's compressed attention is FP8 by design.
+   (archived [receipt](receipts/README.md) `glm-kv-fp8-3a56d4eb`). DeepSeek-V4.1's compressed attention is FP8 by
+   design.
 
 10. **Native FP4/FP8 pair decode.** nvcc 13.2 (PTX ISA 9.2) decodes an FP4 or FP8 pair to a bf16 pair in one
     instruction on `sm_120a`/`sm_121a`, where TF decodes in software today (`fp4pair`, `fp8pair` in `fp_pairs.cuh`,
@@ -490,7 +504,7 @@ below; these are estimates for planning a port, not results.
 
     Qwen4 CUDA shares Inkling 2's EXL3 group launcher for the shared expert's gate and up projections.
     At 1–16 rows, compatible 4-, 5- and 6-bit pairs use two launches instead of four. Other widths and
-    tracing keep the separate projections. With TF_QWEN4_CUDA_EXL3_OVERLAP=1, eligible pairs can
+    tracing keep the separate projections. By default (`TF_QWEN4_CUDA_EXL3_OVERLAP=1`, `0` opts out), eligible pairs can
     run alongside routed experts on a second CUDA stream. The mix waits for both streams, with
     the same per-expert kernels and accumulation order.
 

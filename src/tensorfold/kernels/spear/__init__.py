@@ -1,1 +1,0 @@
-"""SuperSpear champion kernels (CPU)."""

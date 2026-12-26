@@ -1,6 +1,7 @@
 //! Shared Nanbeige4.3-3B geometry, strict BF16 admission and explicit CUDA pack-quantized storage admission.
 const std = @import("std");
 const pq = @import("quant/pack_quantized.zig");
+const json_typed = @import("json_typed.zig");
 
 pub const hidden = 3072;
 pub const intermediate = 10752;
@@ -72,7 +73,7 @@ pub const Storage = union(enum) {
 
 /// The existing Metal and shared BF16 contract keeps refusing quantized storage before geometry checks.
 pub fn admit(a: std.mem.Allocator, json: []const u8) !void {
-    const parsed = std.json.parseFromSlice(Contract, a, json, .{ .ignore_unknown_fields = true }) catch |err|
+    const parsed = json_typed.parseFromSlice(Contract, a, json, .{ .ignore_unknown_fields = true }) catch |err|
         return if (err == error.OutOfMemory) err else error.BadNanbeigeConfig;
     defer parsed.deinit();
     const c = parsed.value;
@@ -94,7 +95,7 @@ fn geometry(c: Contract) !void {
 }
 
 pub fn admitStorage(a: std.mem.Allocator, json: []const u8, why: *pq.Why) !Storage {
-    const parsed = std.json.parseFromSlice(Contract, a, json, .{ .ignore_unknown_fields = true }) catch |err|
+    const parsed = json_typed.parseFromSlice(Contract, a, json, .{ .ignore_unknown_fields = true }) catch |err|
         return if (err == error.OutOfMemory) err else error.BadNanbeigeConfig;
     defer parsed.deinit();
     const c = parsed.value;
@@ -151,7 +152,7 @@ fn release(p: *const pq.Config, why: *pq.Why) !void {
 pub fn readStorage(a: std.mem.Allocator, io: std.Io, dir: []const u8) !Storage {
     const path = try std.fs.path.join(a, &.{ dir, "config.json" });
     defer a.free(path);
-    const json = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
+    const json = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
     defer a.free(json);
     var why: pq.Why = .{};
     return admitStorage(a, json, &why) catch |err| {
@@ -163,7 +164,7 @@ pub fn readStorage(a: std.mem.Allocator, io: std.Io, dir: []const u8) !Storage {
 pub fn read(a: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
     const path = try std.fs.path.join(a, &.{ dir, "config.json" });
     defer a.free(path);
-    const json = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
+    const json = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
     defer a.free(json);
     try admit(a, json);
 }

@@ -37,6 +37,13 @@ pub const Dtype = enum(u8) {
     }
 };
 
+pub const Quant = enum(u8) { none, fractional_q4, modelopt_nvfp4, exl3 };
+pub const q4_group_size: usize = 256;
+/// ModelOpt NVFP4 inputs per e4m3 block scale; the lane packs inputs 64 at a time.
+pub const nvfp4_group_size: usize = 16;
+pub const nvfp4_lane_inputs: usize = 64;
+pub const exl3_block_size: usize = 128;
+
 pub const LayerKind = enum(u8) { sliding, full };
 
 pub const Config = struct {
@@ -50,6 +57,7 @@ pub const Config = struct {
     max_position: usize,
     sliding_window: usize,
     dtype: Dtype = .bf16,
+    quant: Quant = .none,
     layer_kind: [max_layers]LayerKind = @splat(.sliding),
     layer_theta: [max_layers]f64 = @splat(0.0),
     rms_norm_eps: f64,
@@ -134,7 +142,7 @@ pub const Config = struct {
         const is_multimodal = std.mem.eql(u8, top_mt, model_type);
         const is_text_only = std.mem.eql(u8, top_mt, text_type);
         if (!is_multimodal and !is_text_only) return error.UnsupportedModelType;
-        if (hasNonNull(top, "quantization_config") or hasNonNull(top, "quantization")) return error.UnsupportedDtype;
+        const top_quant = try parseQuant(top);
         const text = blk: {
             if (is_multimodal) {
                 const tc = top.get("text_config") orelse return error.MissingField;
@@ -147,7 +155,9 @@ pub const Config = struct {
             }
             break :blk top;
         };
-        if (hasNonNull(text, "quantization_config") or hasNonNull(text, "quantization")) return error.UnsupportedDtype;
+        const text_quant = try parseQuant(text);
+        if (top_quant != .none and text_quant != .none and top_quant != text_quant) return error.UnsupportedDtype;
+        const quant = if (top_quant != .none) top_quant else text_quant;
         if (top.get("vision_config")) |vc| if (vc != .null and vc != .object) return error.BadConfig;
         const dtype_raw = jsonStr(top, "dtype") orelse jsonStr(top, "torch_dtype") orelse
             jsonStr(text, "dtype") orelse jsonStr(text, "torch_dtype") orelse "bfloat16";
@@ -176,6 +186,7 @@ pub const Config = struct {
             .max_position = try needUsize(text, "max_position_embeddings"),
             .sliding_window = try needUsize(text, "sliding_window"),
             .dtype = dtype,
+            .quant = quant,
             .rms_norm_eps = try needNum(text, "rms_norm_eps"),
             .post_norm_eps = if (text.get("post_norm_eps")) |v| try jsonNum(v) else try needNum(text, "rms_norm_eps"),
             .qk_scale_factor = if (text.get("qk_scale_factor")) |v| try jsonNum(v) else 1.0,
@@ -202,7 +213,7 @@ pub const Config = struct {
     pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Config {
         const cfg_path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
         defer gpa.free(cfg_path);
-        const cfg_text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1 << 24));
+        const cfg_text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(64 << 20));
         defer gpa.free(cfg_text);
         const gen_path = try std.fs.path.join(gpa, &.{ dir, "generation_config.json" });
         defer gpa.free(gen_path);
@@ -241,6 +252,20 @@ fn validateGeometry(c: *const Config) !void {
     if (c.max_position == 0 or c.max_position > max_position_cap) return error.InvalidConfig;
     if (c.sliding_window == 0 or c.sliding_window > c.max_position) return error.InvalidConfig;
     if (c.head_dim != 128) return error.HeadDim;
+    if (c.quant == .fractional_q4) {
+        if (c.dtype != .bf16) return error.UnsupportedDtype;
+        if (c.hidden % q4_group_size != 0 or c.intermediate % q4_group_size != 0) return error.InvalidConfig;
+        if ((c.heads * c.head_dim) % q4_group_size != 0 or (c.kv_heads * c.head_dim) % q4_group_size != 0) return error.InvalidConfig;
+    } else if (c.quant == .exl3) {
+        if (c.dtype != .bf16) return error.UnsupportedDtype;
+        if (c.hidden % exl3_block_size != 0 or c.intermediate % exl3_block_size != 0) return error.InvalidConfig;
+        if ((c.heads * c.head_dim) % exl3_block_size != 0 or (c.kv_heads * c.head_dim) % exl3_block_size != 0) return error.InvalidConfig;
+    }
+    if (c.quant == .modelopt_nvfp4) {
+        if (c.dtype != .bf16) return error.UnsupportedDtype;
+        if (c.hidden % nvfp4_lane_inputs != 0 or c.intermediate % nvfp4_lane_inputs != 0) return error.InvalidConfig;
+        if ((c.heads * c.head_dim) % nvfp4_lane_inputs != 0) return error.InvalidConfig;
+    }
     if (c.heads == 0 or c.heads > max_heads or c.kv_heads == 0 or c.kv_heads > max_heads) return error.GroupSize;
     if (c.heads % c.kv_heads != 0 or c.heads / c.kv_heads > 32) return error.GroupSize;
     if (!(c.rms_norm_eps > 0.0 and std.math.isFinite(c.rms_norm_eps))) return error.InvalidConfig;
@@ -327,4 +352,38 @@ fn jsonNum(v: std.json.Value) !f64 {
 
 fn needNum(o: std.json.ObjectMap, k: []const u8) !f64 {
     return jsonNum(o.get(k) orelse return error.MissingField);
+}
+
+fn parseQuant(o: std.json.ObjectMap) !Quant {
+    if (hasNonNull(o, "quantization")) return error.UnsupportedDtype;
+    const qv = o.get("quantization_config") orelse return .none;
+    if (qv == .null) return .none;
+    if (qv != .object) return error.UnsupportedDtype;
+    const qo = qv.object;
+    const method = jsonStr(qo, "quant_method") orelse return error.UnsupportedDtype;
+    if (std.mem.eql(u8, method, "modelopt")) return parseModelOpt(qo);
+    if (std.mem.eql(u8, method, "exl3")) {
+        if (jsonStr(qo, "codebook")) |cb| {
+            if (!std.mem.eql(u8, cb, "mcg") and !std.mem.eql(u8, cb, "mul1") and !std.mem.eql(u8, cb, "inst3")) {
+                return error.UnsupportedDtype;
+            }
+        }
+        return .exl3;
+    }
+    if (!std.mem.eql(u8, method, "fractional_q4")) return error.UnsupportedDtype;
+    const bits = jsonUsize(qo, "bits") orelse return error.UnsupportedDtype;
+    const gs = jsonUsize(qo, "group_size") orelse return error.UnsupportedDtype;
+    const fmt = jsonStr(qo, "format") orelse "packed";
+    if (bits != 4 or gs != q4_group_size or !std.mem.eql(u8, fmt, "packed")) return error.UnsupportedDtype;
+    return .fractional_q4;
+}
+
+/// ModelOpt NVFP4 weights (one recipe, or MIXED_PRECISION checked module by module at load) and no KV quantization.
+fn parseModelOpt(qo: std.json.ObjectMap) !Quant {
+    if (hasNonNull(qo, "kv_cache_quant_algo")) return error.UnsupportedDtype;
+    const algo = jsonStr(qo, "quant_algo") orelse return error.UnsupportedDtype;
+    if (std.mem.eql(u8, algo, "MIXED_PRECISION")) return .modelopt_nvfp4;
+    if (!std.mem.eql(u8, algo, "NVFP4") and !std.mem.eql(u8, algo, "W4A16_NVFP4")) return error.UnsupportedDtype;
+    if (qo.get("group_size") != null and jsonUsize(qo, "group_size") != nvfp4_group_size) return error.UnsupportedDtype;
+    return .modelopt_nvfp4;
 }

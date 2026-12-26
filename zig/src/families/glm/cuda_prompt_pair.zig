@@ -3,6 +3,7 @@ const trace = @import("cuda_prefill_trace.zig");
 const std = @import("std");
 const cuda = @import("cuda");
 const fw = @import("cuda_forward.zig");
+const glue = @import("cuda_glue.zig");
 const weights = @import("cuda_weights.zig");
 const snapshots = @import("cuda_snapshots.zig");
 const engine = @import("cuda_engine.zig");
@@ -18,8 +19,8 @@ pub const Pair = struct {
     pos: cuda.DeviceBuffer, // an i32: where the second chunk's view of the sequence starts
     steps: u64 = 0, // paired steps so far (glm-pair-check counts them)
 
-    pub fn init(d: *const cuda.Driver, w: *const weights.Weights, bp: *const fw.Buffers, pieces: *const fw.Pieces, capacity: usize, joint: bool) !Pair {
-        var b = try fw.Buffers.initTwin(d, w, bp, capacity, joint);
+    pub fn init(d: *const cuda.Driver, w: *const weights.Weights, bp: *const fw.Buffers, pieces: *const fw.Pieces, capacity: usize, joint: bool, mla_ovn: glue.Mla) !Pair {
+        var b = try fw.Buffers.initTwin(d, w, bp, capacity, joint, mla_ovn);
         errdefer b.deinit();
         var p = try fw.Pieces.initTwin(d, pieces);
         errdefer p.deinit();
@@ -61,7 +62,7 @@ pub fn piecesOf(e: *const Engine, b: *const fw.Buffers) ?*const fw.Pieces {
 
 /// Rank 0's choice for the step at `start` (the others take the ids it sends); not with a drafter, prompt rows or prof.
 pub fn pairedAt(e: *const Engine, start: usize, len: usize, from: ?engine.Resume, marks: ?engine.Marks) bool {
-    if (e.pair == null or !e.settings.pair or e.drafter != null or e.prompt_logprobs != null or e.prompt_profs[3] != null) return false;
+    if (e.pair == null or !e.settings.pair or e.has_drafter or e.drafter != null or e.prompt_logprobs != null or e.prompt_profs[3] != null) return false;
     if (e.cur.cuts.items.len > 0) return false; // a paired step would step over a request start
     if (e.pieces.count == 1 and !e.settings.split) return false; // run takes such a chunk whole
     if (!takesTwo(start, len, e.share.world, if (marks) |m| m.at else &.{})) return false;
@@ -76,7 +77,7 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: 
     if (len <= start + ra) return error.BadChunk;
     const rb: usize = @min(len - start - ra, fw.prefill_rows);
     const pair = if (e.pair) |*p| p else return error.BadChunk;
-    if (rb < e.share.world or part.len != @min(len - start, ra + rb + 1) or e.drafter != null or e.prompt_logprobs != null) return error.BadChunk;
+    if (rb < e.share.world or part.len != @min(len - start, ra + rb + 1) or e.has_drafter or e.drafter != null or e.prompt_logprobs != null) return error.BadChunk;
     if (!ringsAgree(e.cur.st.base, e.cur.st.ring_rows, start, rb)) return error.BadChunk; // pairedAt's rule, every rank
     for (part) |id| if (id >= e.c.vocab) return error.TokenOutsideVocabulary; // pairBody embeds staged ids unchecked
     const pair_stamp = trace.span(e.stream, .paired_prefill);
@@ -137,7 +138,8 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: 
 
 /// decode._absorb_rows of a chunk: the MTP head over its next ids `nxt` on its final-norm rows `hidden`.
 pub fn mtpRows(e: anytype, f: anytype, nxt: []const i32, hidden: u64) !void {
-    if (!e.mtp or nxt.len == 0) return;
+    const head = if (@hasField(@TypeOf(e.*), "has_drafter")) e.mtpHead() else e.mtp;
+    if (!head or nxt.len == 0) return;
     const context = trace.mtpContext(nxt.len);
     defer context.end();
     const stamp = trace.span(e.stream, .mtp);

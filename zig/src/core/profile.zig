@@ -33,6 +33,7 @@ pub const Switch = enum {
     TF_KV_PAGE_DISK,
     TF_FLASHNEXT_KV_PAGES,
     TF_FLASHNEXT_KV_PAGES_ALL,
+    TF_FLASHNEXT_STATE_PAGES,
     TF_FLASHNEXT_PENALTIES,
     TF_FLASHNEXT_LOOP_GRAPHS,
     TF_FLASHNEXT_LOOP_LATE,
@@ -210,7 +211,7 @@ const qwen4_scopes: []const Scope = &.{ .{ .backend = "cuda", .families = qwen4_
 /// GLM-5.3-Flash and full GLM-5.3 on the one GLM CUDA engine.
 const glm: []const []const u8 = &.{ "glm5_next", "glm_moe_dsa" };
 /// The CUDA families whose host prompt cache the generic CUDA host builds (cuda_keep_others_test.zig checks the list).
-pub const cuda_cache: []const []const u8 = &.{ "nemotron_h", "nemotron_h_omni", "nemo_speechlm", "glm5_next", "glm_moe_dsa", "minimax_m3_vl", "qwen3_5", "qwen3_5_moe", "sensenova_loop", "qwen4_exp", "kolibri1", "gemma4", "gemma4_unified", "spark2_5", "dory", "lfm2_moe", "muse_spark", "hy_v4_flash", "bailing_hybrid", "ricursive", "inkling2_loop", "lfm3", "ernie5_5_moe", "nanbeige" };
+pub const cuda_cache: []const []const u8 = &.{ "nemotron_h", "nemotron_h_omni", "nemo_speechlm", "glm5_next", "glm_moe_dsa", "minimax_m3_vl", "qwen3_5", "qwen3_5_moe", "sensenova_loop", "qwen4_exp", "kolibri1", "gemma4", "gemma4_unified", "spark2_5", "dory", "lfm2_moe", "muse_spark", "hy_v4_flash", "bailing_hybrid", "ricursive", "inkling2_loop", "lfm3", "ernie5_5_moe", "nanbeige", "muse_glimmer" };
 
 pub const entries = [_]Entry{
     .{ .id = .TF_CUDA_ROUND_TRACE, .families = &.{"qwen3_5"}, .class = .debug, .syntax = .one, .report_values = &.{"1"}, .effect = "Record complete CUDA round attribution in an instrumentation build", .evidence = "Default compiled out; device measurement pending" },
@@ -240,6 +241,7 @@ pub const entries = [_]Entry{
     .{ .id = .TF_KV_SHARE, .families = &.{ "gemma4", "gemma4_unified", "kolibri1", "spark2_5", "glm5_next", "glm_moe_dsa", "dory", "hy_v4_flash", "qwen4_exp" }, .class = .identical, .effect = "Keep prompt states over the core KV pool", .evidence = "#1657" },
     .{ .id = .TF_FLASHNEXT_KV_PAGES, .families = flash, .class = .experimental, .effect = "KV pool page size; no profile qualifies it yet", .evidence = "#1660" },
     .{ .id = .TF_FLASHNEXT_KV_PAGES_ALL, .families = flash, .class = .debug, .syntax = .one, .effect = "Put every stream on pool pages for checks", .evidence = "#1660" },
+    .{ .id = .TF_FLASHNEXT_STATE_PAGES, .families = flash, .class = .identical, .syntax = .one, .effect = "Pool lanes keep states and draft buffers as pieces on any pages, no run", .evidence = "#2444" },
     .{ .id = .TF_FLASHNEXT_PENALTIES, .families = flash, .class = .identical, .report_values = &.{"0"}, .effect = "Presence and frequency penalties on the CUDA lanes by default; exact 0 refuses a nonzero penalty as before", .evidence = "Zero penalties stage and launch nothing; host fixtures in test-flashnext-cuda-penalties-host" },
     .{ .id = .TF_FLASHNEXT_LOOP_GRAPHS, .families = flash, .backend = "cuda", .class = .identical, .report_values = &.{"0"}, .effect = "--loop-adapter at two passes or more: verify, shared-window and rollback windows as CUDA graphs; exact 0 runs them eagerly", .evidence = "Keys add the adapter's scratch and each extra pass's Keep; host fixtures in test-flashnext-loop-graphs-host" },
     .{ .id = .TF_FLASHNEXT_LOOP_LATE, .families = flash, .backend = "cuda", .class = .identical, .report_values = &.{"0"}, .effect = "--loop-adapter at two passes or more: each extra DeltaNet slot keeps a pending-row log; exact 0 replays a partial keep", .evidence = "One GPU only; host fixtures in test-flashnext-loop-graphs-host" },
@@ -250,7 +252,7 @@ pub const entries = [_]Entry{
     .{ .id = .TF_GLM_KV_SPLIT, .families = glm, .class = .identical, .report_values = &.{ "1", "on" }, .effect = "Each stream's KV pages from one rank's owner class, in two regions; a class holds a window, so fewer streams may fit", .evidence = "#2415" },
     .{ .id = .TF_GLM_PROMPT_TAIL, .families = glm, .class = .identical, .syntax = .one, .effect = "Keep a raw prompt's state at its last chunk start, from the chat states' budget", .evidence = "#2226" },
     .{ .id = .TF_GLM_GRAPHS, .families = glm, .class = .identical, .syntax = .one, .effect = "Replay verify windows as CUDA graphs on each rank", .evidence = "#1490" },
-    .{ .id = .TF_GLM_INDEX_SHARE, .families = glm, .class = .identical, .syntax = .one, .effect = "Score a decode window's index pools shared by streams over one kept prefix once a run", .evidence = "Default off; glm-index-share-check byte-equal to each stream's own scores; set on every rank" },
+    .{ .id = .TF_GLM_INDEX_SHARE, .families = glm, .class = .identical, .report_values = &.{"0"}, .effect = "Score a decode window's index pools shared by streams over one kept prefix once a run; exact 0 disables", .evidence = "Default on unless TF_GLM_GRAPHS=1; glm-index-share-check byte-equal; set on every rank" },
     .{ .id = .TF_GLM_HOST_CACHE, .families = glm, .class = .identical, .syntax = .one, .effect = "Keep kept prompt states in pinned host memory instead of on the device", .evidence = "#2370" },
     .{ .id = .TF_GLM_VISION_HOST, .families = &.{"glm5_next"}, .class = .identical, .syntax = .one, .effect = "Keep the vision tower's weights in pinned host memory, staged a unit at a time", .evidence = "#2370" },
     .{ .id = .TF_GLM_INDEX_NAN, .families = &.{ "glm5_next", "glm_moe_dsa" }, .class = .arithmetic, .effect = "preserve NaN index scores", .evidence = "test-glm-index-host and test-glm-index-emulate", .syntax = .one },

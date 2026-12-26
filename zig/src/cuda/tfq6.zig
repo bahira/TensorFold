@@ -10,6 +10,11 @@ const stream_ = @import("stream.zig");
 const kernels = @import("kernels.zig");
 const memory = @import("memory.zig");
 pub const moe_rt = @import("tfq6_moe.zig");
+pub const moe_group = @import("tfq6_moe_group.zig");
+pub const moe_plan = @import("tfq6_moe_plan.zig");
+
+/// The plan kernels of tfq6_moe_plan.cuh.
+pub const PlanFns = struct { plan: Function, gu: Function, down: Function };
 
 pub const MoeLayer = moe_rt.MoeLayer;
 pub const OwnedMoeLayer = moe_rt.OwnedMoeLayer;
@@ -198,7 +203,12 @@ pub const Kernels = struct {
     moe_own_picks: Function,
     moe_bucket: Function,
     moe_gu: Function,
+    moe_gu_half: Function,
+    moe_gu_finish: Function,
     moe_down: Function,
+    moe_gu_group: Function, // a window's experts grouped by expert (tfq6_moe_group.zig)
+    moe_down_group: Function,
+    moe_plan: ?PlanFns = null, // several streams' rows grouped by expert (tfq6_moe_plan.zig)
     moe_ergo_up_relu2: Function,
     moe_ergo_finalize: Function,
     moe_gu_mid_m: Function,
@@ -219,6 +229,8 @@ pub const Kernels = struct {
     moe_gu_a8_32_pre: Function,
     moe_down_a8_32: Function,
     moe_down_a8_64: Function,
+    moe_a8_xq: Function,
+    moe_prompt32: ?moe_rt.tile.Functions = null,
     x_i8: ?DeviceBuffer = null,
     x_i8_elems: usize = 0,
     x_sc: ?DeviceBuffer = null,
@@ -229,6 +241,9 @@ pub const Kernels = struct {
     moe_act_floats: usize = 0,
     moe_batch: ?DeviceBuffer = null,
     moe_batch_slots: usize = 0,
+    moe_xq: ?DeviceBuffer = null, // X ahead's codes and scales (reserveMoeXq): none, no prepass
+    moe_xq_pairs: usize = 0,
+    moe_xq_width: usize = 0,
 
     pub fn load(d: *const Driver) !Kernels {
         if (!kernels.available) return error.BuiltWithoutKernels;
@@ -260,7 +275,16 @@ pub const Kernels = struct {
             .moe_own_picks = try mod.function("tf_tfq6_moe_own_picks"),
             .moe_bucket = try mod.function("tf_tfq6_moe_bucket_tokens"),
             .moe_gu = try mod.function("tf_tfq6_moe_gu_swiglu"),
+            .moe_gu_half = try mod.function("tf_tfq6_moe_gu_half"),
+            .moe_gu_finish = try mod.function("tf_tfq6_moe_gu_finish"),
             .moe_down = try mod.function("tf_tfq6_moe_down"),
+            .moe_gu_group = try mod.function("tf_tfq6_moe_gu_group"),
+            .moe_down_group = try mod.function("tf_tfq6_moe_down_group"),
+            .moe_plan = .{
+                .plan = try mod.function("tf_tfq6_moe_plan"),
+                .gu = try mod.function("tf_tfq6_moe_gu_plan"),
+                .down = try mod.function("tf_tfq6_moe_down_plan"),
+            },
             .moe_ergo_up_relu2 = try mod.function("tf_tfq6_moe_ergo_up_relu2"),
             .moe_ergo_finalize = try mod.function("tf_tfq6_moe_ergo_finalize"),
             .moe_gu_mid_m = try mod.function("tf_tfq6_moe_gu_swiglu_mid_m"),
@@ -281,6 +305,7 @@ pub const Kernels = struct {
             .moe_gu_a8_32_pre = try mod.function("tf_tfq6_moe_gu_a8_32_pre"),
             .moe_down_a8_32 = try mod.function("tf_tfq6_moe_down_a8_32"),
             .moe_down_a8_64 = try mod.function("tf_tfq6_moe_down_a8_64"),
+            .moe_a8_xq = try mod.function("tf_tfq6_moe_a8_xq"),
         };
     }
 
@@ -290,12 +315,15 @@ pub const Kernels = struct {
 
     pub const reserveMoe = @import("tfq6_scratch.zig").Methods.reserveMoe;
 
+    pub const reserveMoeXq = @import("tfq6_scratch.zig").Methods.reserveMoeXq;
+
     pub fn unload(k: *Kernels) void {
         if (k.x_i8) |*b| b.free();
         if (k.x_sc) |*b| b.free();
         if (k.partials) |*b| b.free();
         if (k.moe_act) |*b| b.free();
         if (k.moe_batch) |*b| b.free();
+        if (k.moe_xq) |*b| b.free();
         k.mod.unload();
         k.* = undefined;
     }

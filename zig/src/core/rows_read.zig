@@ -18,7 +18,9 @@ pub fn read(r: *Rows, i: usize) !pc.Saved {
     const f = r.family.vtable;
     const s = r.states.items[i];
     const t0 = write.nowNs();
-    if (r.img.header) |h| try @import("rows_header.zig").check(r.dir, s.name, s.at, h);
+    if (r.img.header) |h| @import("rows_header.zig").check(r.dir, s.name, s.at, h) catch |err| {
+        return if (headerCorrupt(err)) bad(r, s.name, ".st", err) else err;
+    };
     var plan = try prefetch.Plan.of(r, r.gpa, &s);
     defer plan.deinit(r.gpa);
     const fetch = r.fetch;
@@ -43,7 +45,8 @@ pub fn read(r: *Rows, i: usize) !pc.Saved {
 
 /// One file's payload read past the page cache, checked, and copied into `ranges` of `saved`; its bytes on disk.
 fn one(r: *Rows, name: Name, kind: file.Kind, ext: []const u8, at: u32, ranges: []const image.Range, saved: pc.Saved) !u64 {
-    if (r.read_cache.get(r.gpa, name, kind)) |cached| {
+    if (r.read_cache.readAlloc(r.gpa, name, kind)) |cached| {
+        defer r.gpa.free(cached);
         if (cached.len != image.total(ranges)) return bad(r, name, ext, error.RowsRead);
         try scatter(r, name, ext, saved, ranges, cached);
         r.read_cache.enforce(r.gpa);
@@ -54,7 +57,33 @@ fn one(r: *Rows, name: Name, kind: file.Kind, ext: []const u8, at: u32, ranges: 
     const p = try file.path(&buf, r.dir, &chain.hex(name), ext, false);
     var o = file.open(p, kind, name) catch |err| return bad(r, name, ext, err);
     defer o.close();
-    if (o.trailer.payload != n or o.trailer.block != r.keying.block or o.trailer.at != at) return bad(r, name, ext, error.RowsRead);
+    if (o.trailer.block != r.keying.block or o.trailer.at != at) return bad(r, name, ext, error.RowsRead);
+    if ((o.trailer.flags & file.flag_compressed) != 0) {
+        var retained = r.read_cache.allocate(r.gpa, n);
+        defer if (retained) |bytes| r.gpa.free(bytes);
+        var dec: @import("rows_compress_io.zig").StreamDecoder = .{};
+        dec.begin(&o, n) catch |err| return bad(r, name, ext, err);
+        var pieces: std.ArrayList(image.Range) = .empty;
+        defer pieces.deinit(r.gpa);
+        var cursor: image.Cursor = .{};
+        var done: u64 = 0;
+        while (dec.nextChunk(&o) catch |err| return bad(r, name, ext, err)) |chunk| {
+            pieces.clearRetainingCapacity();
+            const planned = try image.nextChunk(ranges, &cursor, chunk.len, &pieces, r.gpa);
+            if (planned != chunk.len) return bad(r, name, ext, error.RowsHash);
+            try scatter(r, name, ext, saved, pieces.items, chunk);
+            if (retained) |bytes| @memcpy(bytes[@intCast(done)..][0..chunk.len], chunk);
+            done += chunk.len;
+        }
+        const disk_bytes = dec.finish(&o) catch |err| return bad(r, name, ext, err);
+        if (done != n) return bad(r, name, ext, error.RowsHash);
+        if (retained) |bytes| {
+            retained = null;
+            r.read_cache.rememberOwned(r.gpa, name, kind, bytes);
+        }
+        return disk_bytes;
+    }
+    if (o.trailer.payload != n) return bad(r, name, ext, error.RowsRead);
     const stage = try r.staged(@min(n, image.copyChunk));
     var retained = r.read_cache.allocate(r.gpa, n);
     defer if (retained) |bytes| r.gpa.free(bytes);
@@ -147,6 +176,11 @@ fn refused(err: anyerror) bool {
     };
 }
 
+/// Whether an early header-check failure signals a missing or corrupt state file (not refusal or OOM).
+fn headerCorrupt(err: anyerror) bool {
+    return err == error.RowsHash or err == error.RowsRead or err == error.RowsMissing;
+}
+
 /// A file's payload copied into `ranges` of `saved`; a refusal of its words is a failed check of the file.
 fn scatter(r: *Rows, name: Name, ext: []const u8, saved: pc.Saved, ranges: []const image.Range, in: []const u8) !void {
     r.img.scatter(r.family.ptr, saved, ranges, in) catch |err| return if (refused(err)) bad(r, name, ext, err) else err;
@@ -193,6 +227,7 @@ fn present(r: *Rows, i: usize) !void {
 
 /// A disk state reaching further than `have`, read back into a new RAM entry where that costs less than prefilling.
 pub fn recall(s: *pc.Store, prompt: []const u32, born: u32, starts: []const u32, spans: []const modes.Span, have: ?*pc.Entry) ?*pc.Entry {
+    if (s.disk) |r| if (r.eviction != null) return @import("prompt_cache_eviction_spill.zig").recall(s, prompt, born, starts, spans, have);
     var before: ?u32 = null;
     return attempt(s, prompt, born, starts, spans, have, &before) catch
         (attempt(s, prompt, born, starts, spans, have, &before) catch have); // two failed reads: still the RAM state
@@ -217,6 +252,7 @@ fn attempt(s: *pc.Store, prompt: []const u32, born: u32, starts: []const u32, sp
     const name = candidate.name;
     const bytes = r.blankBytes(candidate.at);
     if (bytes > s.budget or s.most == 0) return have;
+    const promised: @import("prompt_cache_reserve.zig").Room = if (s.reservation_guard) |g| g.promised else .{};
     r.pinned_disk = name;
     defer r.pinned_disk = null;
     if (have) |h| pin.pinEntry(h);
@@ -226,10 +262,10 @@ fn attempt(s: *pc.Store, prompt: []const u32, born: u32, starts: []const u32, sp
     while (!ready(s, candidate.at, bytes)) {
         if (s.family.vtable.trim) |trim| {
             const spare = s.spare();
-            trim(s.family.ptr, s.budget -| s.held -| bytes);
+            trim(s.family.ptr, s.budget -| s.held -| bytes -| promised.bytes);
             if (s.spare() < spare) continue;
         }
-        s.remove(pin.victimOthers(s, have, prompt, born, bytes, 1) orelse return have);
+        s.remove(pin.victimOthers(s, have, prompt, born, bytes +| promised.bytes, 1 +| promised.slots) orelse return have);
         s.counts.evicted += 1;
     }
     const i = r.find(name) orelse return have; // a spill that made room went past the disk cap and took it
@@ -260,11 +296,13 @@ fn attempt(s: *pc.Store, prompt: []const u32, born: u32, starts: []const u32, sp
 
 /// Room in `s` for a read state of `bytes` at `at` without evicting (a handover import makes room the same way).
 pub fn ready(s: *const pc.Store, at: u32, bytes: u64) bool {
-    if (s.held > s.budget or s.entries.items.len >= s.most) return false;
+    const promised: @import("prompt_cache_reserve.zig").Room = if (s.reservation_guard) |g| g.promised else .{};
+    if (s.held +| promised.bytes > s.budget or s.entries.items.len +| promised.slots >= s.most) return false;
     const f = s.family.vtable;
     // a pool without trim reads into spare storage that takes the state, as a keep would
-    if (f.trim == null) if (f.reuses) |reuses| if (reuses(s.family.ptr, at)) return true;
-    const room = s.budget - s.held;
+    if (f.trim == null) if (f.reuses) |reuses| if (reuses(s.family.ptr, at))
+        return promised.bytes == 0 or bytes +| promised.bytes <= s.spare();
+    const room = s.budget - s.held - promised.bytes;
     const spare = s.spare();
     return spare <= room and bytes <= room - spare;
 }

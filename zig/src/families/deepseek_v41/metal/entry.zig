@@ -51,7 +51,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .slots = slots,
         .context = context,
         .drafts = o.drafts,
-        .cache_bytes = if (stage_link != null) 0 else if (o.prompt_cache_gib) |g| @intFromFloat(@max(g, 0) * (1 << 30)) else 4 << 30,
+        .cache_bytes = if (stage_link != null) 0 else if (o.prompt_cache_gib) |g| @intFromFloat(@max(g, 0) * (1 << 30)) else null,
         .vision = stage_link == null and o.vision != null,
         .image_tokens = if (o.vision) |v| v.image_tokens else 4096,
         .max_images = if (o.vision) |v| v.max_images else 4,
@@ -61,6 +61,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .round_prof = try env.read(bool, "TF_DSV41_ROUND_PROF", false),
         .pool_tokens = if (stage_link != null) null else try env.read(?u64, "TF_DSV41_POOL_TOKENS", null),
         .stage_link = stage_link,
+        .nax_turbo = try env.read(bool, "TF_DSV41_NAX_TURBO", true),
     };
     var bound = if (o.remote_prefill.on()) try @import("core").checkpoint_identity.Bound.stamp(gpa, io, o.dir) else null;
     defer if (bound) |*bn| bn.deinit();

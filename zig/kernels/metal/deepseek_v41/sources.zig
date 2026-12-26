@@ -16,7 +16,7 @@ pub const csa2_attn_dec = csa2_attn ++ @embedFile("csa2_attn_dec.metal");
 /// DeepSeek V4.1 CSA2 sparse attention on pure Metal 3.2 simdgroup_matrix (M1-M5, single-pass and Split-K).
 pub const csa2_sgmm = segs_h ++ @embedFile("csa2_sgmm.metal");
 /// DeepSeek V4.1 opt-in Metal 4 NAX CSA2 prompt attention.
-pub const csa2_nax = @embedFile("csa2_attn_nax.metal");
+pub const csa2_nax = segs_h ++ @embedFile("csa2_attn_nax.metal");
 /// DeepSeek V4.1 DSpark bidirectional block attention sharing KV loads across block rows.
 pub const dspark_attn = @embedFile("dspark_attn.metal");
 /// DeepSeek V4.1's copy of Kimi's expert plan, chains and combine: the E8M0 scale over its full range.
@@ -35,9 +35,27 @@ pub const experts = @embedFile("experts.metal");
 pub const experts_exl3 = @embedFile("experts_exl3.metal");
 /// DeepSeek V4.1's opt-in register-lean EXL3 slots (TF_DSV41_EXL3_REGLEAN), appended after experts_exl3.
 pub const experts_exl3_lean = @embedFile("experts_exl3_lean.metal");
+/// DeepSeek V4.1's opt-in bit-exact dense EXL3 sums on M5 tensor units (TF_DSV41_EXL3_EXACT), after core exl3_nax.
+pub const exl3_exact_units = @embedFile("exl3_exact_units.metal");
+/// The same switch's column norms and its fallback on the walk's own adds, appended after core's walk source.
+pub const exl3_exact_walk = @embedFile("exl3_exact_walk.metal");
 pub const xmma = @embedFile("experts_mma.metal");
 /// DeepSeek V4.1's prompt experts on M5 tensor units, appended to xmma: exact groups there, the rest by decode fmas.
 pub const xunits = @embedFile("experts_units.metal");
+/// DeepSeek V4.1 native MXFP4 grouped MoE prefill on M5+ Metal 4 NAX (MT=128, 0-ULP bfloat16, indirect).
+pub const xnax = @embedFile("experts_mxfp4_nax.metal");
+/// DeepSeek V4.1 native MXFP4 unified decode on M5+ Metal 4 (r=1 lean GEMV + r>=2 NAX 8x32x32).
+pub const xdec = @embedFile("experts_mxfp4_dec.metal");
+/// DeepSeek V4.1 native 1-row FP8 decode GEMV on M5+ Metal 4 (fast1, the fp8_rows pair-tree).
+pub const fp8_nax_dec = @embedFile("fp8_nax_dec.metal");
+/// DeepSeek V4.1 M5+ dense FP8 NAX32 wq_b of the DSpark drafter (1..16 rows), a library apart from fast1.
+pub const fp8_dec_turbo = @embedFile("fp8_dec_turbo.metal");
+/// DeepSeek V4.1 M5+ lossless decode turbo: hcmix_part, LBF11 head, prenorm, combpost.
+pub const decode_turbo = @embedFile("decode_turbo.metal");
+/// DeepSeek V4.1 M5+ fused decode kernels (postnorm, combpost+prenorm, hcpre+norm, normq+kv, argmax, DSpark wq_b).
+pub const decode_fused = segs_h ++ @embedFile("decode_fused.metal");
+/// DeepSeek V4.1 M5+ lossless fused prefill kernels (prenorm+actq, post+prenorm+actq, joinpost).
+pub const prefill_fused = @embedFile("prefill_fused.metal");
 /// DeepSeek-V4.1 sparse-attention indexer top-512 over fp32 score rows.
 pub const topk512 = @embedFile("topk512.metal");
 /// The same top-512 of long rows, appended to topk512: chunk bounds, then the keys at or above the 512th bound.

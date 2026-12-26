@@ -109,7 +109,7 @@ pub const Geometry = struct {
     pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Geometry {
         const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
         defer gpa.free(path);
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
         defer gpa.free(bytes);
         var why: fields.Problem = .{};
         var g = parseWhy(gpa, bytes, &why) catch |e| {
@@ -118,9 +118,10 @@ pub const Geometry = struct {
         };
         g.exlr8 = try @import("cuda_exlr8.zig").Reader.probe(gpa, io, dir);
         if (g.kinds.ct) g.kinds = try @import("cuda_modelopt.zig").ctKinds(gpa, io, dir, g);
+        if (try core.fitq.v2.isDir(io, dir)) return error.UnsupportedFitqVersion;
         if (g.exlr8 or g.moe()) return g;
         const dense = !g.exl3 and (!g.kinds.modelopt or g.bf16);
-        g.fitq = core.fitq.folder.hasModelFile(io, dir);
+        g.fitq = core.fitq.folder.hasV1ModelFile(io, dir);
         g.tfq5 = !g.fitq and dense and cuda.tfq5.hasDense(gpa, io, dir);
         g.tfq3 = !g.fitq and !g.tfq5 and dense and cuda.tfq3_format.hasDense(gpa, io, dir);
         if (!g.fitq and !g.tfq5 and !g.tfq3) return g;
@@ -150,7 +151,6 @@ pub const Geometry = struct {
         }
         return true;
     }
-
     /// Whether the MLPs are routed experts, whose width is `intermediate` (the shared expert's too).
     pub fn moe(g: Geometry) bool {
         return g.experts != 0;

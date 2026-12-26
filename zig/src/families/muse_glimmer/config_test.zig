@@ -1,5 +1,6 @@
 //! Fail-closed admission and negative configuration tests for Muse Glimmer 1.5 and DFlash-2.
 const std = @import("std");
+const mtl = @import("metal");
 const mg = @import("muse_glimmer");
 const Config = mg.config.Config;
 const DConfig = mg.dflash2.DConfig;
@@ -45,6 +46,7 @@ test "Config.parse admits bare muse_glimmer_text and rejects invalid mutations f
         \\ "max_position_embeddings": 8192, "layer_types": ["sliding_attention", "full_attention"]}
     ;
     const ok = try Config.parse(a, bare, null);
+    try std.testing.expectEqual(mg.config.Quant.bf16, ok.quant);
     try std.testing.expectEqual(@as(u32, 1), ok.full_count);
     try std.testing.expectEqual(@as(u32, 1), ok.sliding_count);
     try std.testing.expectEqual(@as(f32, 500000.0), ok.rope_theta[0]);
@@ -70,6 +72,47 @@ test "Config.parse admits bare muse_glimmer_text and rejects invalid mutations f
     }
 }
 
+test "Config.parse admits EXL3 quantization_config and rejects unsupported or malformed quant configs" {
+    const a = std.testing.allocator;
+    const top_exl3 = try replaceOnce(
+        a,
+        valid_cfg,
+        "\"text_config\": {",
+        "\"quantization_config\": {\"quant_method\": \"exl3\", \"bits\": 4.0, \"codebook\": \"mul1\"}, \"text_config\": {",
+    );
+    defer a.free(top_exl3);
+    const c_top = try Config.parse(a, top_exl3, null);
+    try std.testing.expectEqual(mg.config.Quant.exl3, c_top.quant);
+
+    const text_exl3 = try replaceOnce(
+        a,
+        valid_cfg,
+        "\"attention_bias\": false",
+        "\"quantization_config\": {\"quant_method\": \"exl3\", \"bits\": 3.5}, \"attention_bias\": false",
+    );
+    defer a.free(text_exl3);
+    const c_text = try Config.parse(a, text_exl3, null);
+    try std.testing.expectEqual(mg.config.Quant.exl3, c_text.quant);
+
+    // Non-128-multiple geometry must be rejected for EXL3.
+    const bad_geom = try replaceOnce(a, top_exl3, "\"hidden_size\": 256", "\"hidden_size\": 192");
+    defer a.free(bad_geom);
+    try std.testing.expectError(error.BadGeometry, Config.parse(a, bad_geom, null));
+
+    // Malformed or unknown quantization_config must fail closed.
+    const bad_cases = [_]struct { needle: []const u8, repl: []const u8 }{
+        .{ .needle = "\"text_config\": {", .repl = "\"quantization_config\": \"exl3\", \"text_config\": {" },
+        .{ .needle = "\"text_config\": {", .repl = "\"quantization_config\": {\"bits\": 4}, \"text_config\": {" },
+        .{ .needle = "\"text_config\": {", .repl = "\"quantization_config\": {\"quant_method\": \"fp8\"}, \"text_config\": {" },
+        .{ .needle = "\"text_config\": {", .repl = "\"quantization_config\": {\"quant_method\": \"awq\"}, \"text_config\": {" },
+    };
+    for (bad_cases) |tc| {
+        const mut = try replaceOnce(a, valid_cfg, tc.needle, tc.repl);
+        defer a.free(mut);
+        try std.testing.expectError(error.UnsupportedQuantization, Config.parse(a, mut, null));
+    }
+}
+
 test "DConfig.parse validates DFlash-2 geometry and enforces topk vocab ceiling" {
     const a = std.testing.allocator;
     const ok = try DConfig.parse(a, valid_dflash);
@@ -89,5 +132,19 @@ test "DConfig.parse validates DFlash-2 geometry and enforces topk vocab ceiling"
         const mutated = try replaceOnce(a, valid_dflash, tc.needle, tc.repl);
         defer a.free(mutated);
         try std.testing.expectError(tc.err, DConfig.parse(a, mutated));
+    }
+}
+
+test "streamRepackMatrix validates integer and half-bit EXL3 NAX widths" {
+    const dummy: mtl.Buffer = .{ .id = @ptrFromInt(8) };
+    for ([_]u16{ 4, 5, 6, 7, 8, 10, 12, 14, 16 }) |halves| {
+        const mat = mg.exl3.Gpu.streamRepackMatrix(dummy, .{
+            .src_off = 0,
+            .dst_off = 0,
+            .k = 128,
+            .n = 128,
+            .halves = halves,
+        });
+        try std.testing.expectEqual(@as(usize, 64) * halves * 16, try mat.storageBytes());
     }
 }

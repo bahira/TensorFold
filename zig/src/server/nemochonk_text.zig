@@ -126,14 +126,7 @@ pub const NemochonkText = struct {
         var raw: std.ArrayList(u8) = .empty;
         defer raw.deinit(a);
         for (ids) |id| {
-            if (tok.tokenBytes(id)) |bytes| {
-                try raw.appendSlice(a, bytes);
-            } else if (id < tok.num_special) {
-                const s = tok.specials[id].str;
-                if (std.mem.eql(u8, s, "[TOOL_CALLS]") or std.mem.eql(u8, s, "[ARGS]") or std.mem.eql(u8, s, "[CALL_ID]")) {
-                    try raw.appendSlice(a, s);
-                }
-            }
+            if (tok.replyBytes(id)) |bytes| try raw.appendSlice(a, bytes);
         }
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
@@ -169,63 +162,8 @@ pub const NemochonkText = struct {
         return self(ctx).tok.isSpecial(id);
     }
 
-    fn byteToUnicode(b: u8) u21 {
-        if ((b >= 33 and b <= 126) or (b >= 161 and b <= 172) or b >= 174) return b;
-        if (b <= 32) return 256 + @as(u21, b);
-        if (b <= 160) return 289 + @as(u21, b - 127);
-        return 323; // 0xAD
-    }
-
-    fn appendByteLevelJson(a: A, out: *std.ArrayList(u8), raw: []const u8) A.Error!void {
-        var u8buf: [4]u8 = undefined;
-        for (raw) |b| {
-            const cp = byteToUnicode(b);
-            if (cp == '"') {
-                try out.appendSlice(a, "\\\"");
-            } else if (cp == '\\') {
-                try out.appendSlice(a, "\\\\");
-            } else {
-                const n = std.unicode.utf8Encode(cp, &u8buf) catch unreachable;
-                try out.appendSlice(a, u8buf[0..n]);
-            }
-        }
-    }
-
-    /// Synthesizes a ByteLevel HF tokenizer.json for xgrammar, keeping </s>, [TOOL_CALLS], and [ARGS].
     fn grammarTokenizerJson(ctx: *anyopaque, a: A) A.Error![]u8 {
-        const t = self(ctx);
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(a);
-        try out.ensureTotalCapacity(a, @as(usize, t.tok.vocab_size) * 40 + 128);
-        try out.appendSlice(a, "{\"version\":\"1.0\",\"model\":{\"vocab\":{}},\"added_tokens\":[");
-        var first = true;
-        var num_buf: [16]u8 = undefined;
-        for (0..t.tok.num_special) |i| {
-            const id: u32 = @intCast(i);
-            const s = t.tok.specials[i].str;
-            const keep = (id == t.eos[0]) or std.mem.eql(u8, s, "[TOOL_CALLS]") or std.mem.eql(u8, s, "[ARGS]");
-            if (!keep) continue;
-            if (!first) try out.append(a, ',');
-            first = false;
-            try out.appendSlice(a, "{\"id\":");
-            try out.appendSlice(a, std.fmt.bufPrint(&num_buf, "{d}", .{id}) catch unreachable);
-            try out.appendSlice(a, ",\"content\":\"");
-            try appendByteLevelJson(a, &out, s);
-            try out.appendSlice(a, "\"}");
-        }
-        var id: u32 = @intCast(t.tok.num_special);
-        while (id < t.tok.vocab_size) : (id += 1) {
-            const raw = t.tok.tokenBytes(id) orelse continue;
-            if (!first) try out.append(a, ',');
-            first = false;
-            try out.appendSlice(a, "{\"id\":");
-            try out.appendSlice(a, std.fmt.bufPrint(&num_buf, "{d}", .{id}) catch unreachable);
-            try out.appendSlice(a, ",\"content\":\"");
-            try appendByteLevelJson(a, &out, raw);
-            try out.appendSlice(a, "\"}");
-        }
-        try out.appendSlice(a, "],\"decoder\":{\"type\":\"ByteLevel\"}}");
-        return out.toOwnedSlice(a);
+        return self(ctx).tok.grammarTokenizerJson(a) catch error.OutOfMemory;
     }
 
     fn source(_: *anyopaque) []const u8 {
@@ -326,6 +264,71 @@ pub const NemochonkText = struct {
         return "high";
     }
 
+    const SchemaKind = union(enum) { none, object_only, schema: json.Value };
+
+    fn extractResponseSchema(rf: ?json.Value) SchemaKind {
+        const v = rf orelse return .none;
+        if (v != .object) return .none;
+        const kind = if (v.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
+        if (std.mem.eql(u8, kind, "json_object")) return .object_only;
+        if (std.mem.eql(u8, kind, "json_schema")) {
+            if (v.object.get("json_schema")) |js| if (js == .object) {
+                if (js.object.get("schema")) |sc| if (sc == .object) return .{ .schema = sc };
+            };
+        }
+        return .none;
+    }
+
+    fn isHiddenTool(hidden: ?json.Value, name: []const u8) bool {
+        const h = hidden orelse return false;
+        if (h != .array) return false;
+        for (h.array) |item| if (item == .string and std.mem.eql(u8, item.string, name)) return true;
+        return false;
+    }
+
+    fn renderCanonicalTools(a: A, tools: json.Value, hidden: ?json.Value) A.Error!?[]const u8 {
+        if (tools != .array or tools.array.len == 0) return null;
+        var aw: std.Io.Writer.Allocating = .init(a);
+        const w = &aw.writer;
+        const fmt_opts: json.Options = .{ .ascii = false, .compact = false };
+        var emitted: usize = 0;
+        for (tools.array) |entry| {
+            if (entry != .object) continue;
+            const fn_val = if (entry.object.get("function")) |f| (if (f == .object) f else entry) else entry;
+            const fn_obj = fn_val.object;
+            const name_v = fn_obj.get("name") orelse continue;
+            if (name_v != .string or name_v.string.len == 0) continue;
+            if (isHiddenTool(hidden, name_v.string)) continue;
+            w.writeAll(if (emitted == 0) "[" else ", ") catch return error.OutOfMemory;
+            w.writeAll("{\"type\": \"function\", \"function\": {\"name\": ") catch return error.OutOfMemory;
+            json.writeString(w, name_v.string, fmt_opts) catch return error.OutOfMemory;
+            if (fn_obj.get("description")) |dv| if (dv != .null) {
+                w.writeAll(", \"description\": ") catch return error.OutOfMemory;
+                json.write(w, dv, fmt_opts) catch return error.OutOfMemory;
+            };
+            if (fn_obj.get("parameters")) |pv| if (pv != .null) {
+                w.writeAll(", \"parameters\": ") catch return error.OutOfMemory;
+                json.write(w, pv, fmt_opts) catch return error.OutOfMemory;
+            };
+            w.writeAll("}}") catch return error.OutOfMemory;
+            emitted += 1;
+        }
+        if (emitted == 0) return null;
+        w.writeByte(']') catch return error.OutOfMemory;
+        return aw.written();
+    }
+
+    fn messageRole(m: json.Value) []const u8 {
+        if (m != .object) return "";
+        return if (m.object.get("role")) |rv| (if (rv == .string) rv.string else "") else "";
+    }
+
+    fn hasToolCalls(m: json.Value) bool {
+        if (m != .object) return false;
+        const tcs = m.object.get("tool_calls") orelse return false;
+        return tcs == .array and tcs.array.len > 0;
+    }
+
     fn render(_: *anyopaque, a: A, messages: json.Value, options: mt.RenderOptions, problem: *[]const u8) mt.Error!mt.Rendered {
         if (messages != .array) {
             problem.* = "messages must be a JSON array";
@@ -339,11 +342,9 @@ pub const NemochonkText = struct {
         var start_idx: usize = 0;
         var sys_buf: std.ArrayList(u8) = .empty;
         while (start_idx < items.len) : (start_idx += 1) {
-            const m = items[start_idx];
-            if (m != .object) break;
-            const role = if (m.object.get("role")) |rv| (if (rv == .string) rv.string else "") else "";
+            const role = messageRole(items[start_idx]);
             if (!std.mem.eql(u8, role, "system") and !std.mem.eql(u8, role, "developer")) break;
-            const txt = try contentText(a, m.object.get("content"));
+            const txt = try contentText(a, items[start_idx].object.get("content"));
             if (txt.len > 0) {
                 if (sys_buf.items.len > 0) try sys_buf.appendSlice(a, "\n\n");
                 try sys_buf.appendSlice(a, txt);
@@ -355,27 +356,47 @@ pub const NemochonkText = struct {
             try appendSeg(&segs, a, "[/SYSTEM_PROMPT]", true, false);
         }
 
-        // Model settings block (reasoning_effort: low / high / max; xhigh maps to max)
+        // Model settings block (sorted keys: json_schema, reasoning_effort).
         const effort_none = if (options.reasoning_effort) |e| std.mem.eql(u8, e, "none") else false;
-        if (!effort_none and (options.enable_thinking or options.reasoning_effort != null)) {
-            const eff = mapEffort(options.reasoning_effort);
-            const settings = try std.fmt.allocPrint(a, "{{\"reasoning_effort\": \"{s}\"}}", .{eff});
+        const emit_effort = !effort_none and (options.enable_thinking or options.reasoning_effort != null);
+        const schema_kind = extractResponseSchema(options.response_format);
+        if (emit_effort or schema_kind != .none) {
+            var aw: std.Io.Writer.Allocating = .init(a);
+            const w = &aw.writer;
+            const fmt_opts: json.Options = .{ .ascii = false, .compact = false };
+            w.writeByte('{') catch return error.OutOfMemory;
+            var need_comma = false;
+            switch (schema_kind) {
+                .none => {},
+                .object_only => {
+                    w.writeAll("\"json_schema\": {\"type\": \"object\"}") catch return error.OutOfMemory;
+                    need_comma = true;
+                },
+                .schema => |sc| {
+                    w.writeAll("\"json_schema\": ") catch return error.OutOfMemory;
+                    json.write(w, sc, fmt_opts) catch return error.OutOfMemory;
+                    need_comma = true;
+                },
+            }
+            if (emit_effort) {
+                if (need_comma) w.writeAll(", ") catch return error.OutOfMemory;
+                w.print("\"reasoning_effort\": \"{s}\"", .{mapEffort(options.reasoning_effort)}) catch return error.OutOfMemory;
+            }
+            w.writeByte('}') catch return error.OutOfMemory;
             try appendSeg(&segs, a, "[MODEL_SETTINGS]", true, false);
-            try appendSeg(&segs, a, settings, false, false);
+            // Keep json_schema untrusted (request=true) to block control-tag injection.
+            try appendSeg(&segs, a, aw.written(), false, schema_kind != .none);
             try appendSeg(&segs, a, "[/MODEL_SETTINGS]", true, false);
         }
 
-        // Available tools block
-        if (options.tools) |tools| if (tools == .array and tools.array.len > 0) {
-            var aw: std.Io.Writer.Allocating = .init(a);
-            json.write(&aw.writer, tools, .{ .ascii = false, .compact = true }) catch return error.OutOfMemory;
-            const tools_json = aw.written();
+        // Canonical Mistral v15 [AVAILABLE_TOOLS] (strips extra fields, honors hidden_tools).
+        if (options.tools) |tools| if (try renderCanonicalTools(a, tools, options.hidden_tools)) |tools_json| {
             try appendSeg(&segs, a, "[AVAILABLE_TOOLS]", true, false);
             try appendSeg(&segs, a, tools_json, false, true);
             try appendSeg(&segs, a, "[/AVAILABLE_TOOLS]", true, false);
         };
 
-        // Conversation turns
+        // Conversation turns (merges consecutive user turns and consecutive plain assistant turns).
         var i: usize = start_idx;
         while (i < items.len) : (i += 1) {
             const m = items[i];
@@ -383,44 +404,68 @@ pub const NemochonkText = struct {
                 problem.* = "each message must be an object";
                 return error.Template;
             }
-            const role = if (m.object.get("role")) |rv| (if (rv == .string) rv.string else "") else "";
+            const role = messageRole(m);
             if (std.mem.eql(u8, role, "user")) {
                 try appendSeg(&segs, a, "[INST]", true, false);
-                try appendContent(&segs, a, m.object.get("content"), options.images, problem);
+                var wrote = false;
+                while (true) {
+                    const before = segs.items.len;
+                    if (wrote) try appendSeg(&segs, a, "\n\n", false, true);
+                    const sep_idx = segs.items.len;
+                    try appendContent(&segs, a, items[i].object.get("content"), options.images, problem);
+                    if (segs.items.len > sep_idx) {
+                        wrote = true;
+                    } else if (wrote) {
+                        segs.items.len = before;
+                    }
+                    if (i + 1 < items.len and std.mem.eql(u8, messageRole(items[i + 1]), "user")) {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
                 try appendSeg(&segs, a, "[/INST]", true, false);
             } else if (std.mem.eql(u8, role, "assistant")) {
-                const txt = try contentText(a, m.object.get("content"));
-                const reasoning = try contentText(a, m.object.get("reasoning_content") orelse m.object.get("reasoning"));
-                if (reasoning.len > 0) {
-                    try appendSeg(&segs, a, "[THINK]", true, false);
-                    try appendSeg(&segs, a, reasoning, false, true);
-                    try appendSeg(&segs, a, "[/THINK]", true, false);
-                }
-                if (txt.len > 0) try appendSeg(&segs, a, txt, false, true);
-                if (m.object.get("tool_calls")) |tcs| if (tcs == .array) {
-                    for (tcs.array) |tc| if (tc == .object) {
-                        const fn_obj = tc.object.get("function") orelse continue;
-                        if (fn_obj != .object) continue;
-                        const name = if (fn_obj.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
-                        const args = if (fn_obj.object.get("arguments")) |av| switch (av) {
-                            .string => |st| if (st.len > 0) st else "{}",
-                            .null => "{}",
-                            else => blk: {
-                                var aw: std.Io.Writer.Allocating = .init(a);
-                                json.write(&aw.writer, av, .{ .ascii = false, .compact = true }) catch return error.OutOfMemory;
-                                break :blk aw.written();
-                            },
-                        } else "{}";
-                        try appendSeg(&segs, a, "[TOOL_CALLS]", true, false);
-                        try appendSeg(&segs, a, name, false, true);
-                        try appendSeg(&segs, a, "[ARGS]", true, false);
-                        try appendSeg(&segs, a, args, false, true);
+                while (true) {
+                    const cur = items[i];
+                    const cur_txt = try contentText(a, cur.object.get("content"));
+                    const reasoning = try contentText(a, cur.object.get("reasoning_content") orelse cur.object.get("reasoning"));
+                    if (reasoning.len > 0) {
+                        try appendSeg(&segs, a, "[THINK]", true, false);
+                        try appendSeg(&segs, a, reasoning, false, true);
+                        try appendSeg(&segs, a, "[/THINK]", true, false);
+                    }
+                    if (cur_txt.len > 0) try appendSeg(&segs, a, cur_txt, false, true);
+                    if (cur.object.get("tool_calls")) |tcs| if (tcs == .array) {
+                        for (tcs.array) |tc| if (tc == .object) {
+                            const fn_obj = tc.object.get("function") orelse continue;
+                            if (fn_obj != .object) continue;
+                            const name = if (fn_obj.object.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
+                            const args = if (fn_obj.object.get("arguments")) |av| switch (av) {
+                                .string => |st| if (st.len > 0) st else "{}",
+                                .null => "{}",
+                                else => blk: {
+                                    var aw: std.Io.Writer.Allocating = .init(a);
+                                    json.write(&aw.writer, av, .{ .ascii = false, .compact = true }) catch return error.OutOfMemory;
+                                    break :blk aw.written();
+                                },
+                            } else "{}";
+                            try appendSeg(&segs, a, "[TOOL_CALLS]", true, false);
+                            try appendSeg(&segs, a, name, false, true);
+                            try appendSeg(&segs, a, "[ARGS]", true, false);
+                            try appendSeg(&segs, a, args, false, true);
+                        };
                     };
-                };
+                    if (!hasToolCalls(cur) and i + 1 < items.len and std.mem.eql(u8, messageRole(items[i + 1]), "assistant")) {
+                        if (cur_txt.len > 0) try appendSeg(&segs, a, "\n\n", false, true);
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
                 try appendSeg(&segs, a, "</s>", true, false);
             } else if (std.mem.eql(u8, role, "tool")) {
                 try appendSeg(&segs, a, "[TOOL_RESULTS]", true, false);
-                try appendSeg(&segs, a, "[TOOL_CONTENT]", true, false);
                 try appendContent(&segs, a, m.object.get("content"), options.images, problem);
                 try appendSeg(&segs, a, "[/TOOL_RESULTS]", true, false);
             } else if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) {
@@ -449,115 +494,6 @@ pub const NemochonkText = struct {
     }
 };
 
-test "nemochonk grammarTokenizerJson keeps eos and tool markers and encodes ByteLevel pieces" {
-    const gpa = std.testing.allocator;
-    const raw =
-        \\{"config":{"default_num_special_tokens":6,"default_vocab_size":10},
-        \\"special_tokens":[
-        \\{"rank":0,"token_str":"<unk>","is_control":true},
-        \\{"rank":1,"token_str":"<s>","is_control":true},
-        \\{"rank":2,"token_str":"</s>","is_control":true},
-        \\{"rank":3,"token_str":"[INST]","is_control":true},
-        \\{"rank":4,"token_str":"[TOOL_CALLS]","is_control":true},
-        \\{"rank":5,"token_str":"[ARGS]","is_control":true}
-        \\],
-        \\"vocab":[
-        \\{"rank":0,"token_bytes":"IA=="},
-        \\{"rank":1,"token_bytes":"Ilw="},
-        \\{"rank":2,"token_bytes":"Cg=="},
-        \\{"rank":3,"token_bytes":"rQ=="}
-        \\]}
-    ;
-    var nt: NemochonkText = .{ .gpa = gpa, .tok = try Tekken.parse(gpa, raw) };
-    defer nt.tok.deinit();
-    const out = (try nt.text().grammarTokenizerJson(gpa)) orelse return error.ExpectedGrammarJson;
-    defer gpa.free(out);
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const parsed = (try json.parse(arena.allocator(), out)).ok;
-    const dec = parsed.get("decoder") orelse return error.MissingDecoder;
-    try std.testing.expectEqualStrings("ByteLevel", dec.strField("type") orelse "");
-    const added = (parsed.get("added_tokens") orelse return error.MissingAdded).array;
-    try std.testing.expectEqual(@as(usize, 7), added.len);
-    const want = [_]struct { []const u8, []const u8 }{
-        .{ "2", "</s>" },
-        .{ "4", "[TOOL_CALLS]" },
-        .{ "5", "[ARGS]" },
-        .{ "6", "Ġ" },
-        .{ "7", "\"\\" },
-        .{ "8", "Ċ" },
-        .{ "9", "Ń" },
-    };
-    for (added, want) |entry, exp| {
-        try std.testing.expectEqualStrings(exp[0], entry.get("id").?.int);
-        try std.testing.expectEqualStrings(exp[1], entry.strField("content") orelse "");
-    }
-}
-
-test "nemochonk decode replaces split UTF-8 with U+FFFD for Incremental hold-back while tokenBytes stays raw" {
-    const gpa = std.testing.allocator;
-    const raw =
-        \\{"config":{"default_num_special_tokens":3,"default_vocab_size":5},
-        \\"special_tokens":[
-        \\{"rank":0,"token_str":"<unk>","is_control":true},
-        \\{"rank":1,"token_str":"<s>","is_control":true},
-        \\{"rank":2,"token_str":"</s>","is_control":true}
-        \\],
-        \\"vocab":[
-        \\{"rank":0,"token_bytes":"8J8="},
-        \\{"rank":1,"token_bytes":"mIA="}
-        \\]}
-    ;
-    var nt: NemochonkText = .{ .gpa = gpa, .tok = try Tekken.parse(gpa, raw) };
-    defer nt.tok.deinit();
-    const t = nt.text();
-    const raw_lead = (try t.tokenBytes(gpa, 3)) orelse return error.MissingTokenBytes;
-    defer gpa.free(raw_lead);
-    try std.testing.expectEqualSlices(u8, "\xF0\x9F", raw_lead);
-
-    const lead_text = try t.decode(gpa, &.{3});
-    defer gpa.free(lead_text);
-    try std.testing.expectEqualStrings("\u{FFFD}", lead_text);
-
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const rt = @import("reply_text.zig");
-    var inc: rt.Incremental = .{};
-    try std.testing.expectEqualStrings("", try inc.extend(a, t, rt.decodeText, &.{3}));
-    try std.testing.expect(inc.pending());
-    try std.testing.expectEqualStrings("😀", try inc.extend(a, t, rt.decodeText, &.{4}));
-    try std.testing.expect(!inc.pending());
-}
-
-test "nemochonk render formats MODEL_SETTINGS JSON with mistral_common spacing" {
-    const gpa = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const msgs = (try json.parse(a, "[{\"role\":\"user\",\"content\":\"hi\"}]")).ok;
-    var nt: NemochonkText = .{ .gpa = gpa, .tok = undefined };
-    var problem: []const u8 = "";
-    const r = try nt.text().render(a, msgs, .{ .enable_thinking = true, .reasoning_effort = "high" }, &problem);
-    try std.testing.expect(std.mem.indexOf(u8, r.text, "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]") != null);
-}
-
-test "nemochonk vision rendering emits [IMG], reorders lone trailing image, and refuses without --vision" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var problem: []const u8 = "";
-    const msgs_single = (try json.parse(a,
-        \\[{"role":"user","content":[{"type":"text","text":"Describe"},{"type":"image_url","image_url":{"url":"x"}}]}]
-    )).ok;
-    const r1 = try NemochonkText.render(undefined, a, msgs_single, .{ .images = true }, &problem);
-    try std.testing.expect(std.mem.indexOf(u8, r1.text, "[INST][IMG]Describe[/INST]") != null);
-    try std.testing.expectError(error.Template, NemochonkText.render(undefined, a, msgs_single, .{ .images = false }, &problem));
-    try std.testing.expect(std.mem.indexOf(u8, problem, "--vision") != null);
-
-    const msgs_multi = (try json.parse(a,
-        \\[{"role":"user","content":[{"type":"text","text":"A:"},{"type":"image_url","image_url":{"url":"a"}},{"type":"text","text":"B:"},{"type":"image_url","image_url":{"url":"b"}}]}]
-    )).ok;
-    const r2 = try NemochonkText.render(undefined, a, msgs_multi, .{ .images = true }, &problem);
-    try std.testing.expect(std.mem.indexOf(u8, r2.text, "[INST]A:[IMG]B:[IMG][/INST]") != null);
+test {
+    _ = @import("nemochonk_text_test.zig");
 }

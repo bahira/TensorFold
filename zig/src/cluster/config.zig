@@ -1,4 +1,4 @@
-//! cluster.json (tensorfold-cluster/1): nodes, how to reach them, their MCDMA links, per model its layout and budgets.
+//! cluster.json (tensorfold-cluster/1): nodes, transport (mcdma or tcp), links, per model its layout and budgets.
 const std = @import("std");
 const fabric = @import("fabric");
 const node = @import("node.zig");
@@ -9,6 +9,11 @@ const Value = std.json.Value;
 const LinkKind = fabric.rdma.LinkKind;
 
 pub const schema = "tensorfold-cluster/1";
+
+pub const Transport = enum { mcdma, tcp };
+
+pub const default_tcp_data_port: u16 = 7490;
+pub const default_tcp_kv_port: u16 = 7495;
 
 pub const Ssh = struct { user: ?[]const u8 = null, key: ?[]const u8 = null };
 
@@ -32,6 +37,12 @@ pub const Node = struct {
     library: ?[]const u8 = null,
     /// This node's tensorfold by absolute path (ssh's PATH has only system directories); null: `tensorfold` from PATH.
     bin: ?[]const u8 = null,
+    /// Authenticated TCP control-plane port when cluster transport is "tcp" (default 7490).
+    data_port: ?u16 = null,
+    /// Authenticated TCP KV/recurrent handover port when cluster transport is "tcp" (default 7495).
+    kv_port: ?u16 = null,
+    data_port_invalid: bool = false,
+    kv_port_invalid: bool = false,
 };
 
 /// One end of an MCDMA link: its node, RDMA device, meeting interface and peer address, exchange port, GID index.
@@ -116,9 +127,12 @@ pub const Model = struct {
 
 pub const Config = struct {
     name: []const u8,
+    transport: Transport = .mcdma,
+    /// Owner-only rank-secret key file (absolute path) for TCP clusters; null falls back to TF_RANK_SECRET_FILE.
+    rank_secret: ?[]const u8 = null,
     ssh: Ssh = .{},
     nodes: []Node,
-    /// The MCDMA links of the data plane, each declared once; none for fake hosts and planning.
+    /// The MCDMA links of the data plane, each declared once; none for TCP transport, fake hosts, or planning.
     links: []Link = &.{},
     models: []Model,
 
@@ -166,9 +180,17 @@ pub fn parse(a: Allocator, text: []const u8, probs: *Problems) !Config {
     }
     const o = root.object;
     if (!std.mem.eql(u8, str(o.get("schema")) orelse "", schema)) probs.add("schema: must be \"{s}\"", .{schema});
-    const transport = str(o.get("transport")) orelse "mcdma";
-    if (!std.mem.eql(u8, transport, "mcdma")) probs.add("transport: \"{s}\" is not supported; the data plane is MCDMA direct memory access only (no TCP)", .{transport});
-    var c: Config = .{ .name = str(o.get("cluster")) orelse "", .nodes = &.{}, .models = &.{} };
+    const transport_text = str(o.get("transport")) orelse "mcdma";
+    const transport_kind: Transport = if (std.mem.eql(u8, transport_text, "mcdma"))
+        .mcdma
+    else if (std.mem.eql(u8, transport_text, "tcp"))
+        .tcp
+    else blk: {
+        probs.add("transport: \"{s}\" is not supported; expected \"mcdma\" or \"tcp\"", .{transport_text});
+        break :blk .mcdma;
+    };
+    var c: Config = .{ .name = str(o.get("cluster")) orelse "", .transport = transport_kind, .nodes = &.{}, .models = &.{} };
+    if (o.get("rank_secret")) |rs| c.rank_secret = str(rs) orelse "";
     if (c.name.len == 0) probs.add("cluster: a name is required", .{});
     if (o.get("ssh")) |s| if (s == .object) {
         c.ssh = .{ .user = str(s.object.get("user")), .key = str(s.object.get("key")) };
@@ -209,6 +231,12 @@ fn nodes(a: Allocator, v: ?Value, probs: *Problems) ![]Node {
         var n: Node = .{ .name = name, .address = str(x.get("address")) orelse "", .via = str(x.get("via")), .backend = backend orelse .metal, .chip = str(x.get("chip")) orelse str(x.get("gpu")), .root = str(x.get("model_root")) };
         if (x.get("library")) |l| n.library = str(l) orelse "";
         if (x.get("bin")) |b| n.bin = str(b) orelse "";
+        if (x.get("data_port")) |dp| {
+            if (dp == .integer and dp.integer >= 1 and dp.integer <= 65535) n.data_port = @intCast(dp.integer) else n.data_port_invalid = true;
+        }
+        if (x.get("kv_port")) |kp| {
+            if (kp == .integer and kp.integer >= 1 and kp.integer <= 65535) n.kv_port = @intCast(kp.integer) else n.kv_port_invalid = true;
+        }
         if (num(x.get("memory_gb"))) |g| n.memory = @intFromFloat(g * @as(f64, @floatFromInt(node.gib)));
         if (num(x.get("gpu_limit_gb"))) |g| n.gpu_limit = @intFromFloat(g * @as(f64, @floatFromInt(node.gib)));
         if (x.get("ports")) |p| switch (p) {
@@ -357,6 +385,9 @@ fn models(a: Allocator, v: ?Value, probs: *Problems) ![]Model {
 
 /// Names, links, layouts and backend mixes that cannot work, each with what to change.
 pub fn validate(c: Config, probs: *Problems) void {
+    if (c.rank_secret) |rs| if (!std.fs.path.isAbsolute(rs) or std.mem.indexOfScalar(u8, rs, 0) != null) {
+        probs.add("rank_secret: must be the absolute path to an owner-only rank secret file", .{});
+    };
     for (c.nodes, 0..) |n, i| {
         if (!validName(n.name)) probs.add("nodes[{d}].name: 1-20 characters of [A-Za-z0-9_-] (it names the node's MCDMA links)", .{i});
         if (n.address.len == 0) probs.add("nodes[{d}] ({s}).address: required for the launch step", .{ i, n.name });
@@ -376,6 +407,13 @@ pub fn validate(c: Config, probs: *Problems) void {
         if (n.bin) |bin| if (!binOk(bin)) {
             probs.add("nodes[{d}] ({s}).bin: the absolute path of that node's tensorfold, in [A-Za-z0-9_./+-] (it goes into the launch's remote command)", .{ i, n.name });
         };
+        if (n.data_port_invalid) probs.add("nodes[{d}] ({s}).data_port: a TCP port from 1 to 65535", .{ i, n.name });
+        if (n.kv_port_invalid) probs.add("nodes[{d}] ({s}).kv_port: a TCP port from 1 to 65535", .{ i, n.name });
+        if (c.transport == .tcp and !n.data_port_invalid and !n.kv_port_invalid) {
+            const dp = n.data_port orelse default_tcp_data_port;
+            const kp = n.kv_port orelse default_tcp_kv_port;
+            if (dp == kp) probs.add("nodes[{d}] ({s}): data_port and kv_port must differ ({d})", .{ i, n.name, dp });
+        }
     }
     for (c.links, 0..) |l, i| checkLink(c, l, i, probs);
     for (c.models) |m| checkModel(c, m, probs);
@@ -453,8 +491,11 @@ fn checkModel(c: Config, m: Model, probs: *Problems) void {
         for (m.prefill) |p| for (m.decode) |d| if (std.mem.eql(u8, p, d)) probs.add("models.{s}: {s} is both a prefill and a decode node", .{ m.id, p });
         for (m.prefill) |p| if (c.find(p) == null) probs.add("models.{s}.prefill: \"{s}\" is not a node", .{ m.id, p });
         for (m.decode) |p| if (c.find(p) == null) probs.add("models.{s}.decode: \"{s}\" is not a node", .{ m.id, p });
+        checkUniqueRanks(m.id, "prefill", m.prefill, probs);
+        checkUniqueRanks(m.id, "decode", m.decode, probs);
         return;
     }
+    checkUniqueRanks(m.id, "nodes", members, probs);
     if (m.prefill.len > 0 or m.decode.len > 0) probs.add("models.{s}: prefill and decode lists need \"mode\": \"disaggregated\"", .{m.id});
     if (l.tensor > 0 and l.pipeline > 0 and l.tensor * l.pipeline != n) probs.add("models.{s}.parallel: tensor {d} x pipeline {d} must equal its {d} nodes", .{ m.id, l.tensor, l.pipeline, n });
     if (l.tensor > 0 and n % l.tensor != 0) probs.add("models.{s}.parallel.tensor: {d} does not divide its {d} nodes", .{ m.id, l.tensor, n });
@@ -470,6 +511,18 @@ fn checkModel(c: Config, m: Model, probs: *Problems) void {
             const b_idx = c.find(x) orelse continue;
             if (c.nodes[a_idx].backend == c.nodes[b_idx].backend) continue;
             probs.add("models.{s}: {s} ({s}) and {s} ({s}) share a tensor-parallel group; Metal and CUDA kernels give different bits, so put each backend in its own pipeline stage or use \"mode\": \"disaggregated\"", .{ m.id, group[0], @tagName(c.nodes[a_idx].backend), x, @tagName(c.nodes[b_idx].backend) });
+        }
+    }
+}
+
+/// Rank numbers follow the declared node names, independent of their host addresses.
+fn checkUniqueRanks(model_id: []const u8, field: []const u8, rank_names: []const []const u8, probs: *Problems) void {
+    for (rank_names, 0..) |name, i| {
+        for (rank_names[0..i]) |earlier| {
+            if (std.mem.eql(u8, name, earlier)) {
+                probs.add("models.{s}.{s}: node \"{s}\" is listed more than once", .{ model_id, field, name });
+                break;
+            }
         }
     }
 }

@@ -7,6 +7,8 @@
 #include "experts.cuh"
 #include "common/cp_async.cuh"
 #include "common/fp_pairs.cuh"
+#include "common/k32_register_ring.cuh"
+#include "common/cp_stage_ring.cuh"
 
 namespace tf_nvfp4_experts32 {
 
@@ -132,7 +134,14 @@ __device__ __forceinline__ void unit_full(int unit, int lane, int gq, int t, con
     for (int m = 0; m < M; ++m)
 #pragma unroll
       for (int j = 0; j < NTW; ++j) acc[m][0][j][0] = acc[m][0][j][1] = acc[m][0][j][2] = acc[m][0][j][3] = 0.f;
-    k_loop<M, NZ>(acc, blk, bq, KG, lane, t, x0, x1, v0, v1);
+    if constexpr (M == 2 && EPI == 2 && NZ) {
+      // csf0 stores two k32 groups per pair. Decode NZ5 and scale each MMA result in compute_stage.
+      auto fill = [&](Stage<M>& st, int g, int odd) { load_stage<M>(st, blk, g, odd, lane, t, x0, x1, v0, v1); };
+      auto sum = [&](const Stage<M>& st) { compute_stage<M, NZ>(acc, st, bq, v1); };
+      tf_common::K32RegisterRing::run<Stage<M>>(KG, fill, sum);
+    } else {
+      k_loop<M, NZ>(acc, blk, bq, KG, lane, t, x0, x1, v0, v1);
+    }
 #pragma unroll
     for (int m = 0; m < M; ++m) {
       const float g = __ldg(scale + e * M + m);
@@ -235,17 +244,28 @@ __device__ __forceinline__ void prompt_tiles(const __nv_bfloat16* __restrict__ X
     for (int r = 0; r < NT; ++r)
 #pragma unroll
       for (int j = 0; j < NTW; ++j) acc[m][r][j][0] = acc[m][r][j][1] = acc[m][r][j][2] = acc[m][r][j][3] = 0.f;
+  // NZ5's gate-up takes the shared stage ring; csf0 pairs, NZ5 codes and the scale-first fragments stay below.
+  constexpr bool ring = M == 2 && EPI == 2 && NZ;
+  using Ring = tf_common::CpStageRing<STAGES, P::SG>;
   const int steps = (KG + P::SG - 1) / P::SG;
+  if constexpr (ring) {
+    Ring::prime(steps, stage);
+  } else {
 #pragma unroll
-  for (int s = 0; s < STAGES - 1; ++s) {
-    if (s < steps) stage(s, s * P::SG);
-    cp_commit();
+    for (int s = 0; s < STAGES - 1; ++s) {
+      if (s < steps) stage(s, s * P::SG);
+      cp_commit();
+    }
   }
   for (int k = 0; k < steps; ++k) {
-    cp_wait<STAGES - 2>();
-    __syncthreads();
-    if (k + STAGES - 1 < steps) stage((k + STAGES - 1) % STAGES, (k + STAGES - 1) * P::SG);
-    cp_commit();
+    if constexpr (ring) {
+      Ring::next(k, steps, stage);
+    } else {
+      cp_wait<STAGES - 2>();
+      __syncthreads();
+      if (k + STAGES - 1 < steps) stage((k + STAGES - 1) % STAGES, (k + STAGES - 1) * P::SG);
+      cp_commit();
+    }
     if (!active) continue;
     const uint4* xs = sm + (k % STAGES) * P::SU;
 #pragma unroll

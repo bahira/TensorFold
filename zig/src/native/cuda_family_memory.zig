@@ -118,7 +118,9 @@ pub fn weights(comptime F: type, a: Allocator, io: std.Io, o: api.Open, problem:
         problem.* = try std.fmt.allocPrint(a, "cannot estimate checkpoint weight files ({s}); refusing CUDA admission", .{@errorName(err)});
         return null;
     };
-    const text = if (@hasDecl(F, "placementWeightBytes")) try F.placementWeightBytes(a, io, o.dir, o.tp, o.rank, o.drafts and (!@hasDecl(F, "drafterWeightBytes") or o.drafter == null)) else if (@hasDecl(F, "weightShare")) share(F, a, io, o.dir, whole, o.drafts, o.rank, o.tp) catch |err| {
+    const takes_drafter = if (@hasDecl(F, "takes_drafter")) F.takes_drafter else false;
+    const share_drafts = o.drafts and (!takes_drafter or o.drafter == null);
+    const text = if (@hasDecl(F, "placementWeightBytes")) try F.placementWeightBytes(a, io, o.dir, o.tp, o.rank, o.drafts and (!@hasDecl(F, "drafterWeightBytes") or o.drafter == null)) else if (@hasDecl(F, "weightShare")) share(F, a, io, o.dir, whole, share_drafts, o.rank, o.tp) catch |err| {
         problem.* = (if (@hasDecl(F, "explains_open")) F.explain(null, err) else null) orelse try std.fmt.allocPrint(a, "cannot size this rank's weights ({s})", .{@errorName(err)});
         return null;
     } else whole;
@@ -157,6 +159,14 @@ pub fn room(comptime F: type, ptr: *anyopaque, local: u64) !u64 {
 
 /// `o` with the family's own prompt-cache budget (`prompt_cache_gib`) when --prompt-cache-gib is not given.
 pub fn familyOpen(comptime F: type, o: api.Open) api.Open {
+    // A direct Open can bypass the CLI's zero budget. Disable copies as well as implicit pages before sizing.
+    const sharing = @import("cuda_share_refusal.zig");
+    if (sharing.plainConfidential(o) and sharing.eligible(o.model_type)) {
+        var disabled = o;
+        disabled.prompt_cache_gib = 0;
+        disabled.keep = null;
+        return disabled;
+    }
     if (comptime !@hasDecl(F, "prompt_cache_gib")) return o;
     if (o.prompt_cache_gib != null) return o;
     var q = o;
@@ -297,4 +307,25 @@ test "drafter bytes: family drafterWeightBytes is included when --drafter is act
     try std.testing.expectEqual(@as(?u64, 2800), try weights(WithDraft, std.testing.allocator, std.testing.io, drafted, &problem));
     drafted.drafts = false;
     try std.testing.expectEqual(@as(?u64, 2000), try weights(WithDraft, std.testing.allocator, std.testing.io, drafted, &problem));
+}
+
+test "weightShare: family with takes_drafter excludes MTP drafts when --drafter is active" {
+    const GlmLike = struct {
+        pub const takes_drafter = true;
+        pub fn tensorWeightBytes(_: Allocator, _: std.Io, _: []const u8, _: bool) !u64 {
+            return 4000;
+        }
+        pub fn weightShare(_: Allocator, _: std.Io, _: []const u8, total: u64, drafts: bool, _: u32, _: u32) u64 {
+            return if (drafts) total else total - 600;
+        }
+    };
+    var problem: []const u8 = "";
+    const plain: api.Open = .{ .dir = "d", .model_type = "test" };
+    try std.testing.expectEqual(@as(?u64, 4000), try weights(GlmLike, std.testing.allocator, std.testing.io, plain, &problem));
+    var drafted = plain;
+    drafted.drafter = "df2";
+    try std.testing.expectEqual(@as(?u64, 3400), try weights(GlmLike, std.testing.allocator, std.testing.io, drafted, &problem));
+    var no_drafts = plain;
+    no_drafts.drafts = false;
+    try std.testing.expectEqual(@as(?u64, 3400), try weights(GlmLike, std.testing.allocator, std.testing.io, no_drafts, &problem));
 }

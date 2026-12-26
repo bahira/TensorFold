@@ -7,6 +7,7 @@ const api = @import("engine_api");
 const kv = core.kv_pool;
 const weights = @import("weights.zig");
 const model = @import("model.zig");
+const forward = @import("forward.zig");
 const backend = @import("backend.zig");
 const snap = @import("snap.zig");
 const drafter = @import("drafter.zig");
@@ -22,7 +23,7 @@ pub const formats: []const []const u8 = &.{ "fp8-block128", "mxfp4" };
 pub const default_context: i64 = 32768;
 pub const max_segments: u32 = 1;
 /// A prompt chunk's rows (the model's `rows`), the store's grid for a call's HCA rings.
-pub const prompt_rows: u32 = 2048;
+pub const prompt_rows: u32 = model.prompt_rows;
 pub const window_rows: u32 = model.window_rows;
 /// --drafter names the checkpoint's folder: its bundled DSpark draft (model.mtp.*), as Inkling 2's (#5346).
 pub const takes_drafter = true;
@@ -94,6 +95,15 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer own.k.unload();
     // a folder with moe_L{NN}.tffp6: those layers' experts launch from TFQ v6's module on each shard's route
     if (own.w.tfq6Layers() > 0) try own.k.withTfq6(ctx.d, prompt_rows * own.w.config.moe.topk);
+    // Only batch_a8 needs separate room to quantize X ahead of the batched kernels.
+    if (!forward.routed_act_fp32 and own.w.tfq6A8() > 0) {
+        const m = own.w.config.moe;
+        try own.k.tfq.?.reserveMoeXq(prompt_rows * m.topk, @max(m.latent, m.inter));
+        if (sm == 121 and o.tp == 2) {
+            const k = &own.k.tfq.?;
+            k.moe_prompt32 = try cuda.tfq6.moe_rt.tile.Functions.load(k);
+        }
+    }
     // decode qmmf launches dependent (sm_90 on): each loads its weights while the kernel before ends, then waits for it
     own.k.lane.pdl = sm >= 90 and try @import("sys").environment.read(bool, "TF_ERNIE55_PDL", true);
     own.s = try cuda.Stream.init(ctx.d, false);
@@ -102,6 +112,11 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     own.m = try model.Model.init(gpa, ctx.d, own.s, &own.w, &own.k, prompt_rows, @intCast(o.context + window_rows), o.tp == 2);
     errdefer own.m.deinit();
     if (own.link) |l| own.m.peer = l.peer();
+    if (o.tp == 2) own.m.bf16_prompt = @import("qmmf_bf16.zig").serving(&own.k.lane, ctx.d);
+    if (o.tp == 2) own.m.bulk = @import("qmmf_bulk.zig").Bulk.serving(&own.k.lane, ctx);
+    if (own.m.peer) |p| if (try @import("sys").environment.read(bool, "TF_ERNIE55_L2PF", @import("l2pf_plan.zig").byDefault(sm))) {
+        own.m.l2 = try @import("l2pf.zig").L2pf.init(gpa, ctx.d, &own.w, .{ .world = o.tp, .index = p.rank });
+    };
     own.b = try backend.Ernie.init(gpa, &own.m, 1);
     errdefer own.b.deinit();
     if (o.rank == 0) own.b.link = own.link;
@@ -254,8 +269,8 @@ pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, ptr: *anyopaque, dir: []c
         return error.MtpDepthZero;
     };
     if (own.w.draft != null) return error.DSparkAlreadyAttached;
-    // the confidence head prices greedy verify rows only at TF_ERNIE55_CONFIDENCE=1 (and never without the head)
-    const chances = try @import("sys").environment.read(bool, "TF_ERNIE55_CONFIDENCE", false);
+    // the confidence head prices greedy verify rows by default (0 disables; never without the head)
+    const chances = try @import("sys").environment.read(bool, "TF_ERNIE55_CONFIDENCE", true);
     try own.w.loadDraft(io, own.m.d, dir);
     const d = try drafter.Drafter.init(gpa, &own.m, chances);
     errdefer d.deinit();
@@ -334,6 +349,7 @@ test "one rank or two, and a rank below the world" {
     try admit(1, 0);
     try admit(2, 0);
     try admit(2, 1);
+    try std.testing.expectError(error.Ernie55World, admit(3, 0));
     try std.testing.expectError(error.Ernie55World, admit(4, 0));
     try std.testing.expectError(error.BadRank, admit(2, 2));
     try std.testing.expectError(error.BadRank, admit(1, 1));

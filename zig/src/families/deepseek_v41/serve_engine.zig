@@ -21,6 +21,7 @@ const Allocator = std.mem.Allocator;
 const sched_host = @import("sched_host.zig");
 const serve_line = @import("serve_line.zig");
 const round_graph = @import("round_graph.zig");
+const Place = @import("rank_place.zig").Place;
 
 /// The accepted settings of this rank; logging does not change the model or session.
 pub fn logStartup(m: *model.Model, pieces_floor: bool) void {
@@ -40,6 +41,8 @@ fn startupLine(text: []const u8) void {
 }
 
 pub const backends: []const []const u8 = &.{"cuda"};
+/// --tp, --rank, --master, --master-port and --rank-secret: the ranks named on the command line (rankPlace)
+pub const serves: []const []const u8 = &.{"--tp"};
 pub const families: []const api.Family = &.{.{ .model_type = "deepseek_v41", .formats = &.{ "exl3", "fp8" }, .raw_text = false }};
 
 pub fn chip(_: Allocator) ?[]const u8 {
@@ -48,7 +51,32 @@ pub fn chip(_: Allocator) ?[]const u8 {
 
 /// The engine for `o.dir`, or null with `problem` set (the native_engines contract).
 pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
+    const assets = try startable(a, o, problem) orelse return null;
+    const s = Served.openWithLanes(gpa, io, o.dir, assets, o.drafts, o.context, o.prompt_cache_gib, o.lanes, o.lanes_fixed, null, Place.of(o)) catch |e| {
+        problem.* = try std.fmt.allocPrint(a, "the DeepSeek-V4.1 CUDA engine cannot load {s} ({s})", .{ o.dir, @errorName(e) });
+        return null;
+    };
+    return .{ .engine = s.engine(), .close = Served.close, .ctx = s, .halt = Served.halt };
+}
+
+/// A rank above 0 named by `serve --tp N --rank R`: it loads its share and runs rank 0's steps until rank 0 stops.
+pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !bool {
+    const assets = try startable(a, o, problem) orelse return false;
+    const status = @import("serve_cli.zig").followAt(gpa, io, o.dir, assets, o.drafts, Place.of(o)) catch |e| {
+        problem.* = try std.fmt.allocPrint(a, "rank {d} of the DeepSeek-V4.1 CUDA engine cannot follow {s} ({s})", .{ o.rank, o.dir, @errorName(e) });
+        return false;
+    };
+    if (status != 0) problem.* = try std.fmt.allocPrint(a, "rank {d} of the DeepSeek-V4.1 CUDA engine stopped with status {d}", .{ o.rank, status });
+    return status == 0;
+}
+
+/// The assets folder when this checkpoint may start here; null with `problem` set when it may not.
+fn startable(a: Allocator, o: api.Open, problem: *[]const u8) !?[]const u8 {
     if (try o.slideRefusal(a, "CUDA")) |why| {
+        problem.* = why;
+        return null;
+    }
+    if (Place.refusal(o)) |why| {
         problem.* = why;
         return null;
     }
@@ -67,15 +95,10 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = try std.fmt.allocPrint(a, "this build serves deepseek_v41 checkpoints only, not {s}", .{o.model_type});
         return null;
     }
-    const assets = startupEnv("TF_DSV41_ASSETS") orelse {
+    return startupEnv("TF_DSV41_ASSETS") orelse {
         problem.* = model.asset_names.unset;
         return null;
     };
-    const s = Served.open(gpa, io, o.dir, assets, o.drafts, o.context, o.prompt_cache_gib) catch |e| {
-        problem.* = try std.fmt.allocPrint(a, "the DeepSeek-V4.1 CUDA engine cannot load {s} ({s})", .{ o.dir, @errorName(e) });
-        return null;
-    };
-    return .{ .engine = s.engine(), .close = Served.close, .ctx = s, .halt = Served.halt };
 }
 
 pub const Served = struct {
@@ -105,8 +128,44 @@ pub const Served = struct {
         return openBound(gpa, io, dir, assets, drafts, context, prompt_cache_gib, null);
     }
 
-    pub fn openBound(gpa: Allocator, io: std.Io, dir: []const u8, assets: []const u8, drafts: bool, context: ?i64, prompt_cache_gib: ?f64, bound: ?*const @import("core").checkpoint_identity.Bound) !*Served {
-        const m = try model.Model.open(gpa, io, dir, assets, .{ .drafts = drafts, .own_prefill = (try model.ownPrefillEnv()), .layers = try model.layersEnv(gpa), .prompt_cache_gib = prompt_cache_gib, .bound = bound });
+    pub fn openBound(
+        gpa: Allocator,
+        io: std.Io,
+        dir: []const u8,
+        assets: []const u8,
+        drafts: bool,
+        context: ?i64,
+        prompt_cache_gib: ?f64,
+        bound: ?*const @import("core").checkpoint_identity.Bound,
+    ) !*Served {
+        return openWithLanes(gpa, io, dir, assets, drafts, context, prompt_cache_gib, 1, false, bound, null);
+    }
+
+    /// `place`: the ranks serve's flags name (null: the TF_TP_* settings).
+    pub fn openWithLanes(
+        gpa: Allocator,
+        io: std.Io,
+        dir: []const u8,
+        assets: []const u8,
+        drafts: bool,
+        context: ?i64,
+        prompt_cache_gib: ?f64,
+        lanes_n: u32,
+        lanes_fixed: bool,
+        bound: ?*const @import("core").checkpoint_identity.Bound,
+        place: ?Place,
+    ) !*Served {
+        const m = try model.Model.open(gpa, io, dir, assets, .{
+            .drafts = drafts,
+            .own_prefill = (try model.ownPrefillEnv()),
+            .layers = try model.layersEnv(gpa),
+            .context = context,
+            .lanes = lanes_n,
+            .lanes_fixed = lanes_fixed,
+            .prompt_cache_gib = prompt_cache_gib,
+            .bound = bound,
+            .place = place,
+        });
         errdefer m.close();
         if (m.rank() != 0) return error.NotRankZero; // the other ranks run `tf-dsv41 follow`
         const s = try gpa.create(Served);
@@ -117,7 +176,7 @@ pub const Served = struct {
         s.nd = .{};
         // draft pricing: the cached calibration and depth knobs (TF_DSV41_CALIB=measure: timed now, stored)
         const knobs = calib_env.Knobs.fromEnv();
-        const want: calib_env.Shape = .{ .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)) };
+        const want: calib_env.Shape = .{ .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @import("kv_pool_auto.zig").resolvedWindow(context, m.f.opts.limit) };
         var cal = try calib_env.load(gpa, io, knobs, want, 64);
         defer if (cal.path) |p| gpa.free(p);
         if (cal.source == .measure) {
@@ -163,7 +222,7 @@ pub const Served = struct {
         s.clock = .{ .io = io };
         s.core = lanes.Engine.init(gpa, &s.cfg, s.x.backend(), s.clock.clock());
         s.x.attach(&s.core);
-        const window: u32 = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit));
+        const window: u32 = @import("kv_pool_auto.zig").resolvedWindow(context, m.f.opts.limit);
         const pieces_req = try model.Model.piecesEnv();
         const prompt_tail_verify = m.gt.prompt_tail == .verify;
         const pieces_rounds = pieces_req and m.gt.own_prefill and prompt_tail_verify;
@@ -239,6 +298,11 @@ pub const Served = struct {
         if (m.gt.rows) |b| {
             const st = b.stats;
             try w.print(", \"rowgraphs\": {{\"windows\": {d}, \"rows\": {d}, \"padded\": {d}, \"builds\": {d}, \"build_ms\": {d:.2}, \"captures\": {d}, \"capture_ms\": {d:.2}, \"eager\": {d}, \"prep_ms\": {d:.2}, \"stage_ms\": {d:.2}, \"launch_ms\": {d:.2}, \"keep_ms\": {d:.2}}}", .{ st.windows, st.rows, st.padded, st.builds, @as(f64, @floatFromInt(st.build_ns)) / 1e6, st.captures, @as(f64, @floatFromInt(st.capture_ns)) / 1e6, st.eager, @as(f64, @floatFromInt(st.prep_ns)) / 1e6, @as(f64, @floatFromInt(st.stage_ns)) / 1e6, @as(f64, @floatFromInt(st.launch_ns)) / 1e6, @as(f64, @floatFromInt(st.keep_ns)) / 1e6 });
+            // TF_DSV41_GRAPH_MARKS: the per-group GPU times of the replays read, beside the counters above
+            if (b.f.runner.marks) |mk| {
+                mk.readPending();
+                try mk.writeJson(w);
+            }
         }
     }
 
@@ -470,60 +534,4 @@ test "draft sources: DeepSeek names the loaded DSpark pass and never calls NoDra
     try t.expectEqualStrings("DSpark", active.drafter.?.kind);
     const plain = draftSources(false, true);
     try t.expect(plain.copies and !plain.mtp and plain.drafter == null);
-}
-
-test "token recorder: stall configuration reaches the inner engine" {
-    const Fixture = struct {
-        timeout_ns: u64 = 0,
-        fn configure(ctx: *anyopaque, config: api.stall.Config) !void {
-            const f: *@This() = @ptrCast(@alignCast(ctx));
-            f.timeout_ns = config.timeout_ns;
-        }
-    };
-    var f: Fixture = .{};
-    const inner: api.Engine = .{ .ctx = &f, .vtable = &.{
-        .info = undefined,
-        .submit = undefined,
-        .cancel = undefined,
-        .status = undefined,
-        .memory = undefined,
-        .configure_stall = Fixture.configure,
-    } };
-    var r: Recorder = .{ .gpa = std.testing.allocator, .io = std.testing.io, .inner = inner, .path = "unused" };
-    defer r.deinit();
-    const engine_ = r.engine();
-    try std.testing.expect(engine_.vtable.configure_stall != null);
-    try engine_.vtable.configure_stall.?(engine_.ctx, .{ .timeout_ns = 17 });
-    try std.testing.expectEqual(@as(u64, 17), f.timeout_ns);
-}
-
-test "token recorder: a refused submission releases its prompt and live entry" {
-    const Fixture = struct {
-        calls: usize = 0,
-        fn info(_: *anyopaque) api.Info {
-            return .{};
-        }
-        fn submit(ctx: *anyopaque, _: api.Id, _: *const api.Request, _: api.Sink) api.SubmitError!void {
-            const f: *@This() = @ptrCast(@alignCast(ctx));
-            f.calls += 1;
-            return error.Closed;
-        }
-        fn event(_: *anyopaque, _: api.Id, _: *const api.Event) void {}
-    };
-    var f: Fixture = .{};
-    const inner: api.Engine = .{ .ctx = &f, .vtable = &.{
-        .info = Fixture.info,
-        .submit = Fixture.submit,
-        .cancel = undefined,
-        .status = undefined,
-        .memory = undefined,
-    } };
-    var r: Recorder = .{ .gpa = std.testing.allocator, .io = std.testing.io, .inner = inner, .path = "unused" };
-    defer r.deinit();
-    const engine_ = r.engine();
-    const request: api.Request = .{ .prompt = &.{ 1, 2, 3 }, .max_tokens = 1 };
-    const sink: api.Sink = .{ .ctx = &f, .event = Fixture.event };
-    for ([_]api.Id{ 41, 42 }) |id| try std.testing.expectError(error.Closed, engine_.submit(id, &request, sink));
-    try std.testing.expectEqual(@as(usize, 2), f.calls);
-    try std.testing.expectEqual(@as(usize, 0), r.live.count());
 }

@@ -64,6 +64,7 @@ pub const Generation = struct {
     rewrite_close: ?reply_text.Close = null, // the found close token's rewritten offset: the text before it is final
     mini_open: ?usize = null, // where a MiniMax call block first opened in the visible text, if one did
     mini_scanned: usize = 0, // the visible text searched for one, to here
+    mini_rewrite: @import("tool_minimax.zig").Rewriter = .{}, // its blocks as DSML, read on as the text grows
     kimi: ?@import("kimi_reply.zig").Stream = null,
     inkling2: ?@import("inkling2_reply.zig").Stream = null,
     hidden: std.ArrayList(u8) = .empty, // reused for the answer without its call blocks
@@ -154,7 +155,10 @@ pub const Generation = struct {
             };
             g.wrote_ns = nowNs(g.srv.io);
         }
-        if (g.incremental) |*s| return s.flush(g); // parsed as each token landed; sent after the token frame
+        if (g.incremental) |*s| {
+            if (try s.flush(g)) g.wrote_ns = nowNs(g.srv.io);
+            return;
+        }
         if (g.streaming_done) return;
         const fresh = @import("eos_phase.zig").streamed(before, g.ignore_eos, g.ends, chunk[0..landed]);
         if (fresh.ended) g.streaming_done = true;
@@ -172,7 +176,7 @@ pub const Generation = struct {
                 if (g.mini_open == null) g.mini_scanned = raw_visible.len;
             }
             // a reply holding no MiniMax block gets its decode buffer back untouched
-            break :text if (g.mini_open == null) raw_visible else try @import("tool_minimax.zig").dsml(g.a, raw_visible, g.tools);
+            break :text if (g.mini_open == null) raw_visible else try g.mini_rewrite.dsml(g.a, raw_visible, g.tools);
         };
         var answer = text;
         var thought: []const u8 = "";
@@ -352,10 +356,11 @@ pub const Generation = struct {
         // the server ended the reply at its deadline: a late token's EOS, stop string or cap never hides that
         const ended = if (g.deadline_hit) "deadline" else if (g.incremental) |s| s.reason(natural) else natural;
         const stopped: ?u32 = if (g.loop_stop) m.stats.loop_period else null;
-        const reason = if (stopped != null) @import("loop_stop.zig").finish_reason else ended;
         const finished_ns = nowNs(g.srv.io);
         const content_tokens = if (g.grammar.keepsTrailing(g.ignore_eos)) g.collected.items else reply_text.stripTrailing(g.collected.items, g.ends);
         const raw = if (g.incremental != null) "" else try g.srv.text.decode(a, content_tokens);
+        const deferred = if (g.incremental == null) try @import("stream_tool_bridge.zig").deferredReason(g, raw, ended) else ended;
+        const reason = if (stopped != null) @import("loop_stop.zig").finish_reason else deferred;
         const inkling = @import("chat_inkling2.zig").enabled(g.srv);
         const native: ?@import("native_reply.zig").Result = if (g.srv.text.vtable.format == .kimi) try @import("chat_kimi.zig").read(g, content_tokens, true) else if (inkling) try @import("chat_inkling2.zig").read(g, content_tokens, true) else null;
         const raw_visible = g.stops.visible(raw, false);
@@ -370,13 +375,15 @@ pub const Generation = struct {
         const text = if (close.len > 0) try std.mem.concat(a, u8, &.{ visible, close }) else visible;
         var content: []const u8 = text;
         var reasoning: ?[]const u8 = null;
+        var unclosed_tools = false;
         const read = g.thinking or g.recipient != null; // the reply's split text is its content
         if (native) |n| {
             const r = if (inkling) n.reasoning else reply_text.pyStrip(n.reasoning);
             reasoning = if (r.len > 0) r else null;
         } else if (read) {
             const split = if (g.recipient) |*r| try r.split(a, text, if (std.mem.eql(u8, reason, "length")) .cut else if (g.stops.matched(raw) != null) .stopped else .ended) else try reply_text.splitThinkingAt(a, text, true, g.srv.markers, close_at.?, null);
-            const r = reply_text.pyStrip(split.reasoning);
+            unclosed_tools = split.unclosed_tools;
+            const r = if (unclosed_tools) split.reasoning else reply_text.pyStrip(split.reasoning);
             reasoning = if (r.len > 0) r else null;
             content = split.answer;
         } else if (g.srv.info.capability(.reasoning)) {
@@ -385,6 +392,12 @@ pub const Generation = struct {
             reasoning = h.reasoning;
         }
         if (native == null) content = try tool_mistral.rewrite(a, try tool_lfm2.dsml(a, try tool_ernie.dsmlFor(g.srv, a, content, g.tools, true), g.tools, true), g.tools, true);
+        if (unclosed_tools) {
+            const split = try @import("reply_thinking_tools.zig").split(a, .{ .reasoning = reasoning orelse "", .answer = content }, g.tools);
+            const r = reply_text.pyStrip(split.reasoning);
+            reasoning = if (r.len > 0) r else null;
+            content = split.answer;
+        }
         // Recover unclosed-think EOS text as content only with requested reasoning, no tools and no grammar.
         const recovered = g.recover and g.thinking and reasons and reasoning != null and
             reply_text.pyStrip(content).len == 0 and
@@ -519,7 +532,7 @@ pub const Generation = struct {
             .prompt_tokens = prompt_len,
             .cached_tokens = cached_tokens.within(m.cached, prompt_len),
             .completion_tokens = g.collected.items.len,
-            .reasoning_tokens = if (native) |n| n.reasoning_tokens else reply_text.reasoningCount(g.collected.items, think_end),
+            .reasoning_tokens = if (native) |n| n.reasoning_tokens else if (reply_text.directMistralCall(g.srv.markers, visible)) 0 else reply_text.reasoningCount(g.collected.items, think_end),
             .remote_prefix = m.stats.remote_prefix > 0,
             .runtime = .{ .object = runtime },
             .speculative = .{ .object = spec },

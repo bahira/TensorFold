@@ -88,7 +88,7 @@ fn blank(ptr: *anyopaque, at: u32) anyerror!api.prompt_cache.Saved {
     return @ptrCast(k);
 }
 
-/// The last scatter brings the state's own file, words first: every rank seals it then (the words place the head).
+/// The last scatter brings the state's own file, words first: every rank seals it then (the words place its cuts).
 fn scatter(ptr: *anyopaque, saved: api.prompt_cache.Saved, ranges: []const rows.image.Range, in: []const u8) anyerror!void {
     const e = engineOf(ptr);
     const k: *Kept = @ptrCast(@alignCast(saved));
@@ -98,7 +98,7 @@ fn scatter(ptr: *anyopaque, saved: api.prompt_cache.Saved, ranges: []const rows.
         if (ranges[0].len < img.Words.bytes) return error.DiskWords;
         var x: [img.Words.count]u64 = undefined;
         @memcpy(std.mem.sliceAsBytes(&x), in[0..img.Words.bytes]);
-        try ranks.seal(e, k.id, try ranks.decode(e, x, k.at));
+        try ranks.unseal(e, k, x);
     }
     var pieces: std.ArrayList(img.Piece) = .empty;
     defer pieces.deinit(e.gpa);
@@ -213,13 +213,10 @@ pub fn attach(a: Allocator, io: std.Io, ctx: *const cuda.Context, o: api.Open, r
 
 /// The store for `id` through the shared attach, whose staging floor takes a `longest`-token state whole (rows.attach).
 fn open(store: *api.prompt_cache.Store, o: api.Open, root: []const u8, id: u64, longest: u32) !*rows.Rows {
-    const gibs = struct {
-        fn bytes(g: f64) u64 {
-            return @intFromFloat(g * (1 << 30));
-        }
-    }.bytes;
     // spill stays off: an eviction would gather on rank 0 mid-pass while the other ranks wait in the gate's all-reduce
-    return rows.attach(store.gpa, store, .{ .root = root, .identity = id, .cap = gibs(o.learn_gib), .floor = gibs(o.learn_min_free_gib), .daily = gibs(o.learn_daily_gib), .max_age_s = o.learn_max_age_s, .reclaim_others = o.learn_reclaim_others, .lookahead = store.rules.lookahead, .planned = store.rules.planned, .grid = store.rules.grid, .slots = @import("disk_spill.zig").slots(o), .longest = longest });
+    var opts = @import("kept_disk.zig").openOptions(o, root, id, store.rules, longest);
+    opts.spill = .off;
+    return rows.attach(store.gpa, store, opts);
 }
 
 test "GLM disk attach: TF_KV_SHARE and more ranks than the prefixes hold are refused by name" {

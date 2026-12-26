@@ -1,7 +1,9 @@
 //! TF_QWEN_KV_SHARE: a prompt cache over the pool's pages (prompt_radix.zig); a resume adopts them, restores the state.
 const std = @import("std");
 const cuda = @import("cuda");
+const lanes = @import("lanes");
 pub const radix = @import("engine_api").prompt_radix;
+const kv_prompts = @import("core").kv_prompts;
 const kv = @import("core").kv_pool;
 const engine = @import("cuda_engine.zig");
 const pages_mod = @import("cuda_pages.zig");
@@ -13,17 +15,22 @@ const Cache = caches.Cache;
 /// TF_QWEN_KV_SHARE=n: keep prompts as pool pages and at most n recurrent-state snapshots (0, empty or unset: off).
 pub fn sharing() !usize {
     const v = @import("core").profile.given(.TF_QWEN_KV_SHARE) orelse return 0;
-    const snaps = std.fmt.parseInt(usize, v, 10) catch return error.BadQwenKvShare;
-    if (snaps > 0) {
-        const starts = @import("core").profile.lookup("TF_QWEN_REQUEST_STARTS") orelse return snaps;
-        if (std.mem.eql(u8, starts, "1")) return error.QwenRequestStartsWithSharedKv;
-    }
-    return snaps;
+    return std.fmt.parseInt(usize, v, 10) catch error.BadQwenKvShare;
+}
+
+/// The latest message starts a pass keeps, floored to the 4,096-row compute grid (TF_QWEN_REQUEST_STARTS=1, #7241).
+pub fn startsKept() u8 {
+    return if (@import("cuda_request_starts.zig").on()) 4 else 0;
 }
 
 /// Below 4 snapshots a stream, live streams evict each other's before a resume (8 at 8 streams resumed none).
 pub fn fewSnapshots(snaps: usize, parallel: usize) bool {
-    return snaps > 0 and snaps < 4 * parallel;
+    return snaps > 0 and snaps < perStream() * parallel;
+}
+
+/// Snapshots a stream needs: 4, and one for each message start a pass keeps beside them.
+pub fn perStream() usize {
+    return 4 + @as(usize, startsKept());
 }
 
 test "TF_QWEN_KV_SHARE below 4 snapshots a stream is too few; off is not" {
@@ -72,6 +79,22 @@ fn deviceSnapshots() bool {
     return std.mem.eql(u8, v, "1");
 }
 
+/// Message starts floored to the cold pass's grid, where it cuts anyway: a kept start adds a save, not a forward.
+pub fn gridStarts(gpa: std.mem.Allocator, starts: []const u32) ![]u32 {
+    var out: std.ArrayList(u32) = .empty;
+    errdefer out.deinit(gpa);
+    for (starts) |at| {
+        const g = at - at % engine.grid_rows;
+        if (g > 0 and (out.items.len == 0 or out.items[out.items.len - 1] != g)) try out.append(gpa, g);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// The store's rules: a state at the history, grid-floored message starts (startsKept) and the tail, 256 rows apart.
+pub fn rules(page_tokens: u32) radix.Rules {
+    return .{ .page = page_tokens, .min_gap = 256, .min_prompt = 0, .tail = true, .message_starts = startsKept() };
+}
+
 pub const Prefix = struct {
     gpa: std.mem.Allocator,
     e: *Engine,
@@ -82,9 +105,8 @@ pub const Prefix = struct {
     pub fn init(gpa: std.mem.Allocator, e: *Engine, p: *pages_mod.Pages, snaps: usize) !*Prefix {
         const x = try gpa.create(Prefix);
         errdefer gpa.destroy(x);
-        const rules: radix.Rules = .{ .page = p.layout.page_tokens, .min_gap = 256, .min_prompt = 0, .tail = true };
         const pool_pages = radix.pagesOf(kv.Pool, &p.pool, p.layout.pageBytes());
-        x.* = .{ .gpa = gpa, .e = e, .pages = p, .gpu = deviceSnapshots(), .store = try radix.Store.init(gpa, .{ .ptr = x, .vtable = &family }, pool_pages, rules) };
+        x.* = .{ .gpa = gpa, .e = e, .pages = p, .gpu = deviceSnapshots(), .store = try radix.Store.init(gpa, .{ .ptr = x, .vtable = &family }, pool_pages, rules(p.layout.page_tokens)) };
         errdefer x.store.deinit();
         x.store.limit(.{ .pages = p.pool.total(), .snaps = snaps });
         try p.pool.joinReclaim(.{ .ctx = x, .call = reclaim }); // a promise evicts its idle pages before it fails
@@ -102,9 +124,37 @@ pub const Prefix = struct {
         return x.store.reclaim(want);
     }
 
+    fn query(ids: []const u32, salt: ?u64, images: []const radix.Identity) radix.Query {
+        var q = radix.Query.salted(ids, salt);
+        q.images = images;
+        return q;
+    }
+
+    /// A pass's query: with the request's message starts, which the store's rules keep or ignore (startsKept).
+    fn queryStarts(ids: []const u32, salt: ?u64, images: []const radix.Identity, starts: []const u32) radix.Query {
+        var q = query(ids, salt, images);
+        q.message_starts = starts;
+        return q;
+    }
+
     /// Before a pass: the deepest kept boundary (pages in `adopt`, state in `owner.pending`) and the marks to keep.
     pub fn begin(x: *Prefix, prompt: []const u32, salt: ?u64, history_len: u32, shared: []const u32, owner: *Owner, adopt: *std.ArrayList(u32)) !radix.Plan {
-        return x.store.begin(x.gpa, .salted(prompt, salt), history_len, shared, owner, adopt);
+        return x.beginImages(prompt, salt, &.{}, history_len, shared, owner, adopt);
+    }
+
+    pub fn beginImages(
+        x: *Prefix,
+        prompt: []const u32,
+        salt: ?u64,
+        images: []const lanes.stream.Image,
+        history_len: u32,
+        shared: []const u32,
+        owner: *Owner,
+        adopt: *std.ArrayList(u32),
+    ) !radix.Plan {
+        const ids = try kv_prompts.imagesAs(radix.Identity, x.gpa, images);
+        defer x.gpa.free(ids);
+        return x.store.begin(x.gpa, query(prompt, salt, ids), history_len, shared, owner, adopt);
     }
 
     /// The pending state copied into the stream's cache (its lane open and its pages adopted).
@@ -123,24 +173,63 @@ pub const Prefix = struct {
 
     /// At page boundary `at` the tree takes the pages it lacks and the state; ones it held replace the stream's own.
     pub fn keep(x: *Prefix, cache: *Cache, prompt: []const u32, salt: ?u64, at: usize) !void {
+        return x.keepImages(cache, prompt, salt, &.{}, at);
+    }
+
+    pub fn keepImages(
+        x: *Prefix,
+        cache: *Cache,
+        prompt: []const u32,
+        salt: ?u64,
+        images: []const lanes.stream.Image,
+        at: usize,
+    ) !void {
         if (!x.store.on()) return;
         try x.e.stream.synchronize(); // the rows below `at` are written before the tree holds them
+        const img_ids = try kv_prompts.imagesAs(radix.Identity, x.gpa, images);
+        defer x.gpa.free(img_ids);
         const n = at / x.pages.layout.page_tokens;
         const path = try x.gpa.alloc(u32, n);
         defer x.gpa.free(path);
         const mine = try x.gpa.dupe(u32, cache.paged.?.ids[0..n]);
         defer x.gpa.free(mine);
         var owner: Owner = .{ .cache = cache };
-        const kept = x.store.keep(.salted(prompt, salt), @intCast(at), &owner, mine, path);
+        const kept = x.store.keep(query(prompt, salt, img_ids), @intCast(at), &owner, mine, path);
         try x.pages.swap(cache, path[0..kept.shared]);
     }
 
+    pub const Opened = struct { cache: *Cache, plan: radix.Plan };
+
     /// The deepest kept boundary of the prompt `ids` and a pool lane holding its pages; the lane's state put back.
-    pub fn open(x: *Prefix, ids: []const u32, max_new: usize, history_len: u32, shared: []const u32, salt: ?u64) !struct { cache: *Cache, plan: radix.Plan } {
+    pub fn open(
+        x: *Prefix,
+        ids: []const u32,
+        max_new: usize,
+        history_len: u32,
+        shared: []const u32,
+        salt: ?u64,
+    ) !Opened {
+        return x.openImages(ids, max_new, history_len, shared, salt, &.{}, &.{});
+    }
+
+    pub fn openImages(
+        x: *Prefix,
+        ids: []const u32,
+        max_new: usize,
+        history_len: u32,
+        shared: []const u32,
+        salt: ?u64,
+        images: []const lanes.stream.Image,
+        message_starts: []const u32,
+    ) !Opened {
         var owner: Owner = .{};
         var adopt: std.ArrayList(u32) = .empty;
         defer adopt.deinit(x.gpa);
-        var plan = try x.store.begin(x.gpa, .salted(ids, salt), history_len, shared, &owner, &adopt);
+        const img_ids = try kv_prompts.imagesAs(radix.Identity, x.gpa, images);
+        defer x.gpa.free(img_ids);
+        const starts = try gridStarts(x.gpa, message_starts);
+        defer x.gpa.free(starts);
+        var plan = try x.store.begin(x.gpa, queryStarts(ids, salt, img_ids, starts), history_len, shared, &owner, &adopt);
         // the adopted pages are held for this call until openWith takes them
         plan.marks = x.onGrid(plan) catch |err| {
             for (adopt.items) |id| x.pages.pool.release(id);

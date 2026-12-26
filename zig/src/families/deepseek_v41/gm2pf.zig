@@ -18,8 +18,8 @@ pub const cfg_gu: i64 = 1;
 /// TF_DSV41_GM_GU2: gate / up at x3gm.cu's GU2 (128-member passes, kernels_exl3.gu2_cfg) over a plan of bm2
 pub const cfg_gu2: i64 = 2;
 pub const bm2: i64 = 128;
-/// GU2 runs where passes fill: a 4,096-row segment's block (~64 members an expert)
-pub const gu2_rows: i64 = 4096;
+/// GU2 runs where passes fill: wide segments of >= 3,072 rows (~48-64 members an expert, 3840 & 4096)
+pub const gu2_rows: i64 = 3072;
 
 fn gu2On(e: *const E, r: Routed) bool {
     _ = r;
@@ -34,6 +34,17 @@ pub const Get = *const fn ([]const u8) ?[]const u8;
 /// TF_DSV41_GM_V2 by x3gm.config's rule: `(env or "0").strip()` one of "0", "1", "split", else refused.
 pub fn mode(get: Get) !Mode {
     return @fromBackingInt(@intCast(try @import("sys").environment.value(u8, "TF_DSV41_GM_V2", get("TF_DSV41_GM_V2"), 0)));
+}
+
+/// Default-on x3gm v2 (.one) on EXL3 packs whose expert widths fit `k2s`; explicit env always wins.
+pub fn modeFor(get: Get, format: @import("config.zig").Format, widths: *const block.Widths) !Mode {
+    if (get("TF_DSV41_GM_V2") != null) return mode(get);
+    if (format == .release_fp8) return .off;
+    var it = widths.gm.valueIterator();
+    while (it.next()) |w| {
+        if ((w.*[0] | w.*[1]) & ~k2s != 0 or w.*[0] == 0 or w.*[1] == 0) return .off;
+    }
+    return .one;
 }
 
 /// The mode a capture's prefill ran, read from its launches: no `gateup2` is off, one a rotation `one`, more `split`.

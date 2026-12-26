@@ -95,7 +95,7 @@ fn number(o: std.json.ObjectMap, key: []const u8) !f64 {
 pub fn isDFlash(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !bool {
     const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
     defer gpa.free(path);
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
     defer gpa.free(bytes);
     return std.mem.indexOf(u8, bytes, "\"DFlashDraftModel\"") != null;
 }
@@ -187,7 +187,7 @@ pub const Drafter = struct {
         const m = gb.m;
         const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
         defer gpa.free(path);
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
         defer gpa.free(bytes);
         const c = try Config.parse(gpa, bytes, m.geo);
         const x = try gpa.create(Drafter);
@@ -346,7 +346,7 @@ pub const Drafter = struct {
     pub fn projectMany(x: *Drafter, ls: []const Affine4, in: u64, xs: u64, outs: []const u64, rows: usize) !void {
         const A = cuda.qlinear.Affine4Kernels;
         if (ls.len < 2 or ls.len > A.segs_max or ls.len != outs.len) return error.ShapeMismatch;
-        if (x.k.affine.pdl and rows <= x.k.affine.verifyRows()) {
+        if ((x.k.affine.pdl or x.k.affine.split != null) and rows <= x.k.affine.verifyRows()) {
             var many: [A.segs_max]A.Out = undefined;
             for (ls, outs, many[0..ls.len]) |l, out, *v| v.* = .{ .q = l, .out = out };
             return x.k.affine.verifyManyRows(x.s, in, xs, many[0..ls.len], rows);

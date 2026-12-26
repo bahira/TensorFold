@@ -82,6 +82,9 @@ const torch_ops = &[_][]const u8{ "-O3", "--fmad=false", "--ftz=false" };
 const glue = &[_][]const u8{ "-O3", "--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true" };
 
 pub const kernels = [_]Kernel{
+    .{ .name = "q4wide_fp8", .flags = &.{"-O3"}, .min_sm = 80 },
+    .{ .name = "q4wide_dense", .flags = glue, .min_sm = 80 },
+    .{ .name = "qwen4_prompt_state", .flags = glue, .min_sm = 80 },
     .{ .name = "qwen4_projection", .flags = glue },
     .{ .name = "qwen4_gdn", .flags = glue },
     .{ .name = "qwen4_hc", .flags = glue },
@@ -165,11 +168,20 @@ pub const kernels = [_]Kernel{
     .{ .name = "nvfp4_round", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: bf16 rows rounded to NVFP4 in place (cuda/nvfp4_round.zig)
     .{ .name = "embed_rows", .flags = &.{"-O3"} }, // ours: MLX affine and bf16 token rows (cuda/embed_rows.zig)
     .{ .name = "lfm2", .flags = glue }, // ours: LFM2's short convolution, QK norm and rotary, gates and label rows
+    .{ .name = "nemotron_decision", .flags = glue, .min_sm = 80 }, // ours: Nemotron Decision glue and attention
     .{ .name = "lfm2_moe", .flags = glue }, // ours: LFM2.5-24B-A2B's router, Liquid's 3-tap conv and commit (liquid_conv.cuh)
     .{ .name = "dots_mocr", .flags = glue }, // ours: dots.mocr's text q|k|v RoPE, vision 2-D rotary and patch bias
     .{ .name = "lfm3", .flags = glue }, // ours: LFM3's 7-tap Liquid conv and commit (liquid_conv.cuh)
     .{ .name = "vit", .flags = glue }, // ours: vision towers' LayerNorm, Linear epilogues, activations, unshuffle
     .{ .name = "moss_image", .flags = glue }, // ours: MOSS-Image's modulated norm, q/k rotary, situ, gated add
+    .{ .name = "qwen_image", .flags = glue, .min_sm = 80 }, // ours: Qwen-Image-2.1 DiT/TE glue, prefill, BF16 FA2
+    .{ .name = "qwen_image_vae", .flags = glue }, // ours: Wan2.2 64ch VAE im2col, RMSNorm, SiLU and resampling
+    // ours: Qwen-Image NVFP4 activations, fused SwiGLU and pre-packed MXFP8 FA2
+    .{ .name = "qwen_image_nvfp4", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 120 },
+    .{ .name = "ideogram46", .flags = glue, .min_sm = 80 }, // ours: Ideogram 4.6 DiT/TE norms, MRoPE D=256, FA2
+    .{ .name = "ideogram46_vae", .flags = glue }, // ours: Ideogram 4.6 Flux2 2D VAE GroupNorm32, im2col, softmax
+    // ours: Ideogram 4.6 NVFP4 activation quantization and D=256 MXFP8 FA2
+    .{ .name = "ideogram46_nvfp4", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 120 },
     .{ .name = "nemo_audio", .flags = glue }, // ours: Nemotron Transcribe's audio encoder glue and head-64 attention
     .{ .name = "moss_image_decoder", .flags = glue }, // ours: MOSS-Image's fp32 decoder (unpack, convolutions, norms)
     .{ .name = "moss_image_encoder", .flags = glue }, // ours: MOSS-Image's prompt encoder (Qwen3.5 norms, rotary, delta rule)
@@ -179,6 +191,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "tree_round", .flags = &.{"-O3"} }, // ours: verified tree rounds for every family (cuda/tree_round.zig)
     .{ .name = "act_rows", .flags = &.{"-O3"} }, // ours: SwiGLU, output gates, group sums (cuda/act_rows.zig)
     .{ .name = "gemma4_ple", .flags = &.{"-O3"} }, // ours: Gemma 4 E-series per-layer inputs (gemma4/cuda_ple.zig)
+    .{ .name = "gemma4_moe", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: Gemma 4 26B-A4B MoE + fused V=262K head argmax
     .{ .name = "gdn_prep", .flags = &.{"-O3"} }, // ours: Gated DeltaNet conv, norms, g and beta (cuda/gdn_prep.zig)
     .{ .name = "qk_rows", .flags = &.{"-O3"} }, // ours: QK norm, RoPE and the cache write (cuda/qk_rows.zig)
     .{ .name = "qmmf", .flags = &.{"-O3"}, .native_fp = true, .min_sm = 80 }, // nvfp4/qmmf.cu (FP8G, FP4), tensorfold_nvfp4_v3
@@ -195,6 +208,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "window_attention", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: sliding-window attention (cuda/window_attention.zig)
     .{ .name = "window_rows", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: window attention at head dims 256 and 512 (cuda/window_attention.zig)
     .{ .name = "window_pages", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: window_rows.cuh over paged caches (Dory, Gemma 4, Spark)
+    .{ .name = "window_vonly", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: Gemma 4 31B V-only global pages
     .{ .name = "moe_glue", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: sigmoid top-k and the weighted combine (cuda/moe_glue.zig)
     .{ .name = "mla", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: MLA, 64 roped columns and 128-wide heads, on GLM's chunk bodies
     .{ .name = "dense_rows", .flags = &.{"-O3"} }, // ours: bf16 rows times weight rows into fp32 (cuda/dense_rows.zig)
@@ -205,6 +219,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "ling_act", .flags = &.{"-O3"} }, // ours: Ling-3.1's dense SwiGLU in its clamp order (glm_swiglu.cuh)
     .{ .name = "glm_ops", .flags = &.{"-O3"} }, // ours: GLM's integer work the Python family did in torch (the DSA token lists)
     .{ .name = "glm_index", .flags = &.{"-O3"}, .min_sm = 80 }, // a prompt chunk's DSA scores and top-512 pools
+    .{ .name = "glm_loop_mla", .flags = glue, .min_sm = 80 }, // GLM-5.4 looped layers: dual-bank MLA, IEEE ops
     .{ .name = "hy4_indexpool", .src = "hy4_flash/indexpool", .flags = &.{ "-O3", "--fmad=false" } },
     .{ .name = "hy4_engram", .src = "hy4_flash/engram", .flags = &.{ "-O3", "--fmad=false" } },
     .{ .name = "hy4_engram_fp8", .src = "hy4_flash/engram_fp8", .flags = &.{ "-O3", "--fmad=false" } },
@@ -290,6 +305,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "muse_attention", .src = "muse_spark/attention", .flags = &.{"-O3"} }, // Muse Spark: head_dim 64 decode attention
     .{ .name = "muse_dflash2", .src = "muse_spark/dflash2", .flags = glue }, // Muse Spark: DFlash2 convs, top-k, selector walk
     .{ .name = "muse_experts2", .src = "muse_spark/experts2", .flags = &.{"-O3"}, .min_sm = 80 }, // Muse Spark: 32-member expert tiles
+    .{ .name = "muse_glimmer_nvfp4", .flags = glue }, // Muse Glimmer 1.5: ModelOpt NVFP4 embedding rows
     .{ .name = "muse_linear", .src = "muse_spark/linear_multi", .flags = &.{ "-O3", "--expt-relaxed-constexpr" }, .min_sm = 80 }, // Muse Spark: q/k/v/gate in one launch
     .{ .name = "drama3_staged_gemv", .flags = glue, .min_sm = 80 },
     .{ .name = "drama3", .flags = &.{"-O3"} },
@@ -307,6 +323,9 @@ pub const kernels = [_]Kernel{
     .{ .name = "fitq_fuse", .flags = &.{"-O3"}, .min_sm = 80 }, // FITQ fused norm/SiLU activation producers
     .{ .name = "fitq_moe", .flags = &.{"-O3"}, .min_sm = 80 }, // FITQ uniform routed-expert kernels and plan split
     .{ .name = "fitq_mix", .flags = &.{"-O3"}, .min_sm = 80 }, // FITQ compact 1D mixed-code routed-expert kernels
+    .{ .name = "nc_exl3_dense", .src = "nemochonk/nc_exl3_dense", .flags = &.{"-O3"}, .min_sm = 80 }, // NemoChonk EXL3 4/3 bpw dense rotations, MMA, dequant
+    .{ .name = "nc_exl3_moe_dec", .src = "nemochonk/nc_exl3_moe_dec", .flags = &.{"-O3"}, .min_sm = 80 }, // NemoChonk EXL3 pruned MoE bucketing, decode MMA, combine
+    .{ .name = "nc_exl3_moe_prefill", .src = "nemochonk/nc_exl3_moe_prefill", .flags = &.{"-O3"}, .min_sm = 80 }, // NemoChonk EXL3 pruned MoE grouped prefill MMA
 };
 
 /// Production CUDA images constructed beside the main catalog by cuda.zig.
@@ -314,6 +333,9 @@ pub const standalone = [_]Kernel{
     .{ .name = "h3", .flags = &.{"-O3"}, .min_sm = 80 },
     .{ .name = "h3_image_decoder", .flags = &.{ "-O3", "--fmad=false" }, .min_sm = 80 },
     .{ .name = "h3_image_prompt", .flags = &.{"-O3"}, .min_sm = 80 },
+    .{ .name = "exl3_quant_ops", .flags = &.{"-O3"}, .min_sm = 80 },
+    .{ .name = "exl3_quant_viterbi", .flags = &.{"-O3"}, .min_sm = 80 },
+    .{ .name = "exl3_quant_beam", .flags = &.{"-O3"}, .min_sm = 80 },
 };
 
 /// Exact legacy TFQ units built with `--use_fast_math`; every other CUDA unit stays off fast math.

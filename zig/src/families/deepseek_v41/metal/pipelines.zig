@@ -15,6 +15,12 @@ pub const compress = @import("compress.zig");
 pub const engram = @import("engram.zig");
 pub const cand = @import("cand.zig");
 pub const xmma = @import("experts_mma.zig");
+pub const xnax = @import("experts_mxfp4_nax.zig");
+pub const xdec = @import("experts_mxfp4_dec.zig");
+pub const fp8_nax_dec = @import("fp8_nax_dec.zig");
+pub const decode_turbo = @import("decode_turbo.zig");
+pub const decode_fused = @import("decode_fused.zig");
+pub const prefill_fused = @import("prefill_fused.zig");
 pub const fused = @import("fused.zig");
 pub const hc = @import("hc.zig");
 pub const glue_k = @import("glue_k.zig");
@@ -26,7 +32,7 @@ pub const tfq6 = @import("moe_tfq6.zig");
 pub const topk_bounded = @import("topk_bounded.zig");
 
 /// Rows a decode launch carries at most (the row kernels' widest tier).
-pub const max_rows = 16;
+pub const max_rows = @import("launch_rows.zig").max_rows;
 
 /// The shapes the kernels fix at compile time: a config that differs is refused before anything is built.
 pub fn check(c: *const Config) !void {
@@ -44,6 +50,17 @@ pub fn check(c: *const Config) !void {
     const eng_k = c.hashCols() * c.engram_head_dim;
     if (c.engram_layers.len > 0 and (c.engram_head_dim != engram.head or c.engram_gate_clamp != 1e-6 or fp8.tilesOf(eng_k, 1) > fp8.max_tiles)) return error.UnsupportedEngram;
     try exl3.check(c);
+}
+
+/// CSA2 NAX attention scope split between prompt prefill and ordinary/segmented decode.
+pub const NaxScope = struct { prefill: bool, decode: bool };
+
+/// Explicit TF_DSV41_CSA2_NAX beats both flags; unset turbo enables prefill only, nax_turbo keeps both.
+pub fn resolveNaxScope(csa2_nax_override: ?bool, nax_turbo: bool, prefill_tensorops: Mode, available: bool) NaxScope {
+    if (!available) return .{ .prefill = false, .decode = false };
+    if (csa2_nax_override) |explicit| return .{ .prefill = explicit, .decode = explicit };
+    if (nax_turbo) return .{ .prefill = true, .decode = true };
+    return .{ .prefill = prefill_tensorops == .turbo, .decode = false };
 }
 
 pub const Pipelines = struct {
@@ -73,6 +90,12 @@ pub const Pipelines = struct {
     cand: mtl.Pipeline,
     cand_segs: mtl.Pipeline,
     xmma: xmma.Pipelines,
+    xnax: ?xnax.Pipelines = null,
+    xdec: ?xdec.Pipelines = null,
+    fp8_dec: ?fp8_nax_dec.Pipelines = null,
+    decode_turbo: ?decode_turbo.Pipelines = null,
+    decode_fused: ?decode_fused.Pipelines = null,
+    prefill_fused: ?prefill_fused.Pipelines = null,
     fused: fused.Pipelines,
     hc: hc.Pipelines,
     glue_k: glue_k.Pipelines,
@@ -87,14 +110,17 @@ pub const Pipelines = struct {
     pub const LoadOptions = struct {
         exl3_fast: bool = false,
         exl3_moe128: ?bool = null,
-        /// TF_EXL3_ROW_SPLIT_K: K slices for the opt-in Split-K Compensated TwoSum; 0 keeps the default.
+        /// Split-K Compensated TwoSum slices; 0 keeps tf_exl3_matmul_row (the server passes TF_EXL3_ROW_SPLIT_K).
         split_k: u32 = 0,
-        /// TF_EXL3_PREFILL_TENSOROPS: off, twosum (BK=16 TwoSum), or turbo (Stage 3B-Plus) EXL3 prefill.
+        /// TF_EXL3_PREFILL_TENSOROPS: off, twosum, or turbo; turbo enables NAX prefill attention only.
         prefill_tensorops: Mode = .off,
         /// TF_DSV41_EXL3_REGLEAN: the register-lean exact EXL3 slot kernels on Apple10+ GPUs.
         exl3_reglean: bool = false,
         /// TF_EXL3_FAST_DECODE: compensated-TwoSum mul1 SWAR 1-8-row decode; default on; =0 exact.
         fast_decode: bool = true,
+        /// TF_DSV41_EXL3_EXACT: decode's dense mcg EXL3 sums on the tensor units, in the default's bits (off).
+        exl3_exact: bool = false,
+        nax_turbo: ?bool = null,
     };
 
     pub fn load(a: std.mem.Allocator, device: mtl.Device, c: *const Config) !Pipelines {
@@ -109,13 +135,16 @@ pub const Pipelines = struct {
         errdefer p.fp8.deinit();
         p.tile = try fp8_tile.Pipelines.load(device);
         errdefer p.tile.deinit();
-        p.mma = try fp8_mma.Pipelines.load(device);
+        const nax_turbo = (opts.nax_turbo orelse try @import("sys").environment.read(bool, "TF_DSV41_NAX_TURBO", false)) and device.tensorUnits();
+        p.mma = if (nax_turbo) try fp8_mma.Pipelines.loadTurbo(device) else try fp8_mma.Pipelines.load(device);
         errdefer p.mma.deinit();
         p.attn = if (c.mtp_layers > 0) try attn.Pipelines.loadWithDspark(device) else try attn.Pipelines.load(device);
         errdefer p.attn.deinit();
         if (try @import("sys").environment.read(bool, "TF_DSV41_CSA2_SGMM", false)) try p.attn.enableSgmm(device);
-        if (try attn.nax.chosen()) try p.attn.enableNax(device);
-        p.index = try index.Pipelines.load(device);
+        const nax_override = try @import("sys").environment.read(?bool, "TF_DSV41_CSA2_NAX", null);
+        const nax_scope = resolveNaxScope(nax_override, nax_turbo, opts.prefill_tensorops, attn.nax.available(device));
+        if (nax_scope.prefill or nax_scope.decode) try p.attn.enableNaxWith(device, nax_scope.decode);
+        p.index = if (nax_turbo) try index.Pipelines.loadTurbo(device) else try index.Pipelines.load(device);
         errdefer p.index.deinit();
         p.experts = try experts.Pipelines.load(a, device);
         errdefer p.experts.deinit();
@@ -147,6 +176,18 @@ pub const Pipelines = struct {
         errdefer p.cand_segs.deinit();
         p.xmma = try xmma.Pipelines.load(a, device);
         errdefer p.xmma.deinit();
+        p.xnax = if (nax_turbo) xnax.Pipelines.load(device) catch null else null;
+        errdefer if (p.xnax) |*q| q.deinit();
+        p.xdec = if (nax_turbo) xdec.Pipelines.load(device) catch null else null;
+        errdefer if (p.xdec) |*q| q.deinit();
+        p.fp8_dec = if (nax_turbo) fp8_nax_dec.Pipelines.load(device) catch null else null;
+        errdefer if (p.fp8_dec) |*q| q.deinit();
+        p.decode_turbo = if (nax_turbo) decode_turbo.Pipelines.load(device) catch null else null;
+        errdefer if (p.decode_turbo) |*q| q.deinit();
+        p.decode_fused = if (nax_turbo) decode_fused.Pipelines.load(device) catch null else null;
+        errdefer if (p.decode_fused) |*q| q.deinit();
+        p.prefill_fused = if (nax_turbo) prefill_fused.Pipelines.load(device) catch null else null;
+        errdefer if (p.prefill_fused) |*q| q.deinit();
         p.fused = try fused.Pipelines.load(device);
         errdefer p.fused.deinit();
         p.hc = try hc.Pipelines.load(device);
@@ -157,12 +198,12 @@ pub const Pipelines = struct {
         errdefer p.fold.deinit();
         p.gate_fast = try gate_fast.Pipelines.load(device);
         errdefer p.gate_fast.deinit();
-        p.lbf11 = if (device.tensorUnits() and (@import("sys").environment.read(bool, "TF_DSV41_LBF11", true) catch true))
+        p.lbf11 = if (nax_turbo and (@import("sys").environment.read(bool, "TF_DSV41_LBF11", true) catch true))
             mtl.lbf11.GemvPipelines.load(device, sources.lbf11_gemv) catch null
         else
             null;
         errdefer if (p.lbf11) |*lb| lb.deinit();
-        p.x3 = if (c.format == .exl3) try exl3.Pipes.loadWith(device, .{ .fast_moe = opts.exl3_fast, .moe128 = opts.exl3_moe128, .split_k = opts.split_k, .prefill_tensorops = opts.prefill_tensorops, .reglean = opts.exl3_reglean, .fast_decode = opts.fast_decode }) else null;
+        p.x3 = if (c.format == .exl3) try exl3.Pipes.loadWith(device, .{ .fast_moe = opts.exl3_fast, .moe128 = opts.exl3_moe128, .split_k = opts.split_k, .prefill_tensorops = opts.prefill_tensorops, .reglean = opts.exl3_reglean, .fast_decode = opts.fast_decode, .exact = opts.exl3_exact }) else null;
         return p;
     }
 
@@ -187,6 +228,12 @@ pub const Pipelines = struct {
         p.cand.deinit();
         p.cand_segs.deinit();
         p.xmma.deinit();
+        if (p.xnax) |*q| q.deinit();
+        if (p.xdec) |*q| q.deinit();
+        if (p.fp8_dec) |*q| q.deinit();
+        if (p.decode_turbo) |*q| q.deinit();
+        if (p.decode_fused) |*q| q.deinit();
+        if (p.prefill_fused) |*q| q.deinit();
         p.fused.deinit();
         p.hc.deinit();
         if (p.x3) |*x| x.deinit();
@@ -220,4 +267,50 @@ fn one(device: mtl.Device, text: []const u8, name: []const u8) !mtl.Pipeline {
 /// The exact routing specialization compiled by routeAt.
 pub fn routeSource(a: std.mem.Allocator, e: u32, topk: u32) ![]u8 {
     return try std.fmt.allocPrint(a, "#define TF_DSV41_E {d}\n#define TF_DSV41_TOPK {d}\n{s}", .{ e, topk, sources.dsv41.route });
+}
+
+test "decode launches stay inside the 1..16 rows whose bits do not depend on the row count" {
+    // csa2_nax keeps one Split-K count over these rows; the non-BOS guard's row mask holds 64
+    try std.testing.expectEqual(attn_nax_rows, max_rows);
+    try std.testing.expect(max_rows <= 64);
+}
+
+const attn_nax_rows = @import("csa2_nax.zig").max_decode_rows;
+
+test "dsv41 pipelines: CSA2 NAX tri-state override and turbo decode isolation" {
+    const overrides = [_]?bool{ null, false, true };
+    const modes = [_]Mode{ .off, .twosum, .turbo };
+    for ([_]bool{ false, true }) |available| {
+        for ([_]bool{ false, true }) |nax_turbo| {
+            for (modes) |mode| {
+                for (overrides) |ov| {
+                    const got = resolveNaxScope(ov, nax_turbo, mode, available);
+                    if (!available) {
+                        try std.testing.expectEqual(NaxScope{ .prefill = false, .decode = false }, got);
+                    } else if (ov) |explicit| {
+                        try std.testing.expectEqual(NaxScope{ .prefill = explicit, .decode = explicit }, got);
+                    } else if (nax_turbo) {
+                        try std.testing.expectEqual(NaxScope{ .prefill = true, .decode = true }, got);
+                    } else {
+                        try std.testing.expectEqual(NaxScope{ .prefill = mode == .turbo, .decode = false }, got);
+                    }
+                }
+            }
+        }
+    }
+    const turbo_prefill = resolveNaxScope(null, false, .turbo, true);
+    try std.testing.expect(turbo_prefill.prefill and !turbo_prefill.decode);
+    const forced_off = resolveNaxScope(false, true, .turbo, true);
+    try std.testing.expect(!forced_off.prefill and !forced_off.decode);
+    const forced_on = resolveNaxScope(true, false, .off, true);
+    try std.testing.expect(forced_on.prefill and forced_on.decode);
+}
+
+test {
+    _ = @import("csa2_nax.zig");
+    _ = xnax;
+    _ = xdec;
+    _ = fp8_nax_dec;
+    _ = fp8_mma;
+    _ = decode_turbo;
 }

@@ -38,7 +38,7 @@ pub const Model = struct {
     pub fn load(a: std.mem.Allocator, io: std.Io, target: *Target, dir: []const u8, bits: Bits) !*Model {
         const path = try std.fs.path.join(a, &.{ dir, "config.json" });
         defer a.free(path);
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
         defer a.free(text);
         const c = try draft_cfg.parse(a, text);
         try draft_cfg.bind(c, .{ .hidden = target.c.hidden, .vocab = target.c.vocab, .layers = target.c.layers });
@@ -99,7 +99,7 @@ pub const Model = struct {
     /// The model's own taps ring gets `rows` committed rows from `taps` (the synthetic check feeds it this way).
     pub fn absorb(m: *Model, taps: backend_mod.Ref, rows: u32) !void {
         if (m.backend.failed or m.backend.frame.active or m.backend.transaction != null or rows == 0 or rows > 128) return error.BadCommittedTaps;
-        const ring: @import("../qwen27/tap_ring.zig").Ring = .{ .buf = m.pending, .end = &m.committed_end, .window = m.graph.config.window, .stride = @as(usize, m.graph.config.tapWidth()) * 2 };
+        const ring: @import("dflash").tap_ring.Ring = .{ .buf = m.pending, .end = &m.committed_end, .window = m.graph.config.window, .stride = @as(usize, m.graph.config.tapWidth()) * 2 };
         try ring.absorb(taps.buf, taps.off, rows);
     }
     /// Every committed tap the session lacks absorbed, 128 rows a frame, from where the window still holds them.

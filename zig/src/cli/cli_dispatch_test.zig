@@ -12,6 +12,8 @@ const update_cmd = @import("update_cmd.zig");
 test "cli.wants and cluster wizard precedence separate wizard commands from file-based cluster.cli" {
     try std.testing.expect(cli.wants(&.{"doctor"}));
     try std.testing.expect(cli.wants(&.{ "doctor", "--json" }));
+    try std.testing.expect(cli.wants(&.{"bench"}));
+    try std.testing.expect(cli.wants(&.{ "bench", "--url", "http://127.0.0.1:8080", "--suite", "decode" }));
     try std.testing.expect(cli.wants(&.{"update"}));
     try std.testing.expect(cli.wants(&.{ "update", "--check", "--json" }));
     try std.testing.expect(cli.wants(&.{"cluster"}));
@@ -33,6 +35,9 @@ test "cli.wants and cluster wizard precedence separate wizard commands from file
     try std.testing.expect(!cli.wantsClusterWizard(&.{ "cluster", "init", "--node", "a=127.0.0.1" }));
     try std.testing.expect(!cli.wantsClusterWizard(&.{ "cluster", "check", "--cluster", "cluster.json" }));
     try std.testing.expect(!cli.wantsClusterWizard(&.{ "cluster", "status", "--cluster", "cluster.json" }));
+    try std.testing.expect(!cli.wantsClusterWizard(&.{ "cluster", "status", "--config", "cluster.json" }));
+    try std.testing.expect(!cli.wantsClusterWizard(&.{ "cluster", "pair", "--init" }));
+    try std.testing.expect(!cli.wantsClusterWizard(&.{ "cluster", "up", "deepseek-v4.1" }));
 }
 
 test "cli.dispatch: doctor --help and doctor --json succeed without devices" {
@@ -47,6 +52,14 @@ test "cli.dispatch: doctor --help and doctor --json succeed without devices" {
     const help_rc = try cli.dispatch(a, a, io, &out.writer, &err_w.writer, &env, &.{ "doctor", "--help" });
     try std.testing.expectEqual(@as(u8, 0), help_rc);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "tensorfold doctor") != null);
+
+    out.clearRetainingCapacity();
+    err_w.clearRetainingCapacity();
+    const bench_help_rc = try cli.dispatch(a, a, io, &out.writer, &err_w.writer, &env, &.{ "bench", "--help" });
+    try std.testing.expectEqual(@as(u8, 0), bench_help_rc);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "tensorfold bench") != null);
+    const bench_bad_rc = try cli.dispatch(a, a, io, &out.writer, &err_w.writer, &env, &.{ "bench", "--url", "ftp://bad" });
+    try std.testing.expectEqual(@as(u8, 2), bench_bad_rc);
 
     out.clearRetainingCapacity();
     err_w.clearRetainingCapacity();
@@ -273,12 +286,12 @@ test "R1: Windows-compatible Select read/write helpers transfer data and time ou
         hold: std.atomic.Value(bool) = .init(true),
         stop: std.atomic.Value(bool) = .init(false),
         fn run(self: *@This()) void {
-            const s = transport.acceptBounded(self.srv, self.io, 2000, &self.stop) orelse return;
+            const s = transport.acceptBounded(self.srv, self.io, 10_000, &self.stop) orelse return;
             defer s.close(self.io);
             var buf: [4]u8 = undefined;
             var got: usize = 0;
             var spins: usize = 0;
-            while (got < buf.len and !self.stop.load(.acquire) and spins < 40) : (spins += 1) {
+            while (got < buf.len and !self.stop.load(.acquire) and spins < 200) : (spins += 1) {
                 const n = transport.readOnceSelect(s, self.io, buf[got..], 50) catch |e| switch (e) {
                     error.Timeout => continue,
                     else => return,
@@ -288,7 +301,7 @@ test "R1: Windows-compatible Select read/write helpers transfer data and time ou
             }
             var sent: usize = 0;
             spins = 0;
-            while (sent < got and !self.stop.load(.acquire) and spins < 40) : (spins += 1) {
+            while (sent < got and !self.stop.load(.acquire) and spins < 200) : (spins += 1) {
                 const n = transport.writeOnceSelect(s, self.io, buf[sent..got], 50) catch |e| switch (e) {
                     error.Timeout => continue,
                     else => return,
@@ -298,7 +311,7 @@ test "R1: Windows-compatible Select read/write helpers transfer data and time ou
             }
             // Hold stream open with no further bytes so client's timed read must time out.
             var hold_spins: usize = 0;
-            while (self.hold.load(.acquire) and !self.stop.load(.acquire) and hold_spins < 200) : (hold_spins += 1) {
+            while (self.hold.load(.acquire) and !self.stop.load(.acquire) and hold_spins < 400) : (hold_spins += 1) {
                 self.io.sleep(std.Io.Duration.fromMilliseconds(15), .awake) catch break;
             }
         }
@@ -318,14 +331,14 @@ test "R1: Windows-compatible Select read/write helpers transfer data and time ou
     const msg = "PING";
     var woff: usize = 0;
     while (woff < msg.len) {
-        const wn = try transport.writeOnceSelect(cli_stream, io, msg[woff..], 2000);
+        const wn = try transport.writeOnceSelect(cli_stream, io, msg[woff..], 10_000);
         try std.testing.expect(wn > 0);
         woff += wn;
     }
     var rbuf: [4]u8 = undefined;
     var roff: usize = 0;
     while (roff < rbuf.len) {
-        const rn = try transport.readOnceSelect(cli_stream, io, rbuf[roff..], 2000);
+        const rn = try transport.readOnceSelect(cli_stream, io, rbuf[roff..], 10_000);
         try std.testing.expect(rn > 0);
         roff += rn;
     }

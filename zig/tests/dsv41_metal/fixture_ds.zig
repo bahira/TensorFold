@@ -17,8 +17,8 @@ pub const Ds = struct {
         return initWith(a, io, fixture.dsparkConfig(), limit, seed, slots, .{});
     }
 
-    /// `init` of config `c` with `o`'s GPU chain, top-K, candidates, and narrow block options.
-    pub fn initWith(a: std.mem.Allocator, io: std.Io, c: host.config.Config, limit: u32, seed: u64, slots: u32, o: struct { gpu_chain: bool = false, markov_topk: u32 = 0, candidates: ?u32 = null, narrow: u32 = 0 }) !*Ds {
+    /// `init` of config `c` with `o`'s GPU chain, top-K, trees, candidates, narrow block, drafter (null: `c`'s).
+    pub fn initWith(a: std.mem.Allocator, io: std.Io, c: host.config.Config, limit: u32, seed: u64, slots: u32, o: struct { gpu_chain: bool = false, markov_topk: u32 = 0, trees: bool = false, candidates: ?u32 = null, narrow: u32 = 0, drafter: ?host.config.Format = null }) !*Ds {
         const d = try a.create(Ds);
         errdefer a.destroy(d);
         d.a = a;
@@ -26,7 +26,7 @@ pub const Ds = struct {
         errdefer d.r.deinit();
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        const img = try fixture.image(a, &d.r.c, seed);
+        const img = try fixture.imageStored(a, &d.r.c, seed, o.drafter orelse d.r.c.format);
         defer a.free(img);
         try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = img });
         const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
@@ -35,7 +35,7 @@ pub const Ds = struct {
         defer pack.deinit();
         d.w = try pkg.dspark.loadWeights(a, io, d.r.device, &pack, &d.r.c);
         errdefer d.w.deinit();
-        d.pass = try pkg.dspark.Pass.init(a, d.r.device, d.r.queue, &d.r.c, &d.r.p, &d.r.s, &d.r.tables, &d.r.top.?, &d.w, .{ .slots = slots, .candidates = o.candidates orelse d.r.c.vocab, .gpu_chain = o.gpu_chain, .markov_topk = o.markov_topk, .narrow = o.narrow });
+        d.pass = try pkg.dspark.Pass.init(a, d.r.device, d.r.queue, &d.r.c, &d.r.p, &d.r.s, &d.r.tables, &d.r.top.?, &d.w, .{ .slots = slots, .candidates = o.candidates orelse d.r.c.vocab, .gpu_chain = o.gpu_chain, .markov_topk = o.markov_topk, .trees = o.trees, .narrow = o.narrow });
         return d;
     }
 

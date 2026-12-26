@@ -2,6 +2,7 @@
 const std = @import("std");
 const hip = @import("hip");
 const lanes = @import("lanes");
+const serve = @import("hip_serve");
 const core = @import("core");
 const living = @import("../living.zig");
 const admit = @import("admit.zig");
@@ -42,6 +43,7 @@ pub const Loaded = struct {
     deinit: *const fn (*anyopaque) void,
     streams: usize,
     startup: []const u8,
+    offer: serve.Offer = .{},
 };
 
 pub const Refused = admit.Refused;
@@ -82,7 +84,7 @@ fn mtpQuantization(a: std.mem.Allocator, io: std.Io, dir: []const u8) !?[]const 
 pub fn factsOf(a: std.mem.Allocator, io: std.Io, dir: []const u8, problem: *[]const u8) Refused!admit.Facts {
     var lesson: [64]u8 = undefined;
     return .{
-        .config = readText(a, io, dir, "config.json", 1 << 22) catch |err| return refuse(
+        .config = readText(a, io, dir, "config.json", 64 << 20) catch |err| return refuse(
             a,
             problem,
             "cannot read {s}/config.json ({t})",
@@ -337,6 +339,7 @@ pub fn open(
         .deinit = release,
         .streams = p.streams,
         .startup = p.startup,
+        .offer = .{ .prompt_cache = p.cache.pages > 0 and p.cache.snaps > 0 },
     };
 }
 

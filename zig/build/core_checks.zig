@@ -201,14 +201,48 @@ pub fn tuneHostTests(b: *std.Build, target: std.Build.ResolvedTarget, test_step:
 
 /// Host tests for `tensorfold verify` exactness seal CLI, comparison engine, and loopback HTTP transport.
 pub fn verifyHostTests(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *std.Build.Step) void {
+    const core = b.createModule(.{ .root_source_file = b.path("zig/src/core/root.zig"), .target = target, .link_libc = true });
     const verify_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/src/cli/verify_test.zig"),
         .target = target,
         .optimize = .Debug,
         .link_libc = true,
+        .imports = &.{.{ .name = "core", .module = core }},
     }) }));
     const step = b.step("test-verify-host", "Bit-exactness seal CLI, diff localization, tamper checks and HTTP");
     step.dependOn(&verify_tests.step);
+    test_step.dependOn(step);
+}
+
+/// Host tests for `tensorfold bench` CLI parsing, prompts, metrics, exactness parity, and loopback HTTP.
+pub fn benchHostTests(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *std.Build.Step) void {
+    const module = b.createModule(.{
+        .root_source_file = b.path("zig/src/cli/bench_test.zig"),
+        .target = target,
+        .optimize = .Debug,
+        .link_libc = true,
+    });
+    const bench_tests = b.addRunArtifact(b.addTest(.{ .root_module = module }));
+    const step = b.step("test-bench-host", "Reproducible bench CLI, metrics, exactness parity, redaction and HTTP");
+    step.dependOn(&bench_tests.step);
+    test_step.dependOn(step);
+    const focused = b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = &.{ "bench V2", "bench V3" } }));
+    b.step("test-bench-v2-host", "Canonical evidence, redaction and truthful benchmark receipts without sockets").dependOn(&focused.step);
+}
+
+/// Host tests for Linux Apple Silicon `apple_pmp` memory DVFS detection and `doctor` integration.
+pub fn doctorApplePmpHostTests(b: *std.Build, target: std.Build.ResolvedTarget, test_step: *std.Build.Step) void {
+    const pmp_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/src/cli/doctor_apple_pmp.zig"),
+        .target = target,
+        .optimize = .Debug,
+        .link_libc = true,
+    }) }));
+    const step = b.step(
+        "test-doctor-apple-pmp-host",
+        "Linux Apple Silicon apple_pmp DVFS doctor detection, sysfs probe, and report integration",
+    );
+    step.dependOn(&pmp_tests.step);
     test_step.dependOn(step);
 }
 

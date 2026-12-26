@@ -28,57 +28,60 @@ pub fn mlxMetalStd(b: *std.Build) []const u8 {
 }
 
 /// Whether this Mac has a working Metal shader compiler (Xcode's MetalToolchain, not a stub or CLT).
-fn hasMetalCompiler(b: *std.Build) bool {
+pub fn hasMetalCompiler(b: *std.Build) bool {
     b.graph.poisonCache(); // installing Xcode or MetalToolchain changes the answer
     if (b.runFallible(&.{ "xcrun", "-sdk", "macosx", "metal", "--version" }, .{ .stderr_behavior = .ignore }) == .success) return true;
     std.log.warn("skipping precompiled Metal shader checks: xcrun metal unavailable (run xcodebuild -downloadComponent MetalToolchain)", .{});
     return false;
 }
 
-pub fn metallib(b: *std.Build, name: []const u8, sources: []const []const u8, flags: []const []const u8) std.Build.LazyPath {
+/// The NemoChonk Metal determinism run (no SDK, no device): the kernels and dispatch helpers, checked as source.
+pub fn determinismRun(b: *std.Build, optimize: std.builtin.OptimizeMode) *std.Build.Step.Run {
+    const root = b.createModule(.{ .root_source_file = b.path("zig/tests/metal_nemochonk_det.zig"), .target = b.graph.host, .optimize = if (b.user_input_options.contains("optimize")) optimize else .Debug });
+    const run = b.addRunArtifact(b.addTest(.{ .root_module = root }));
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    return run;
+}
+
+/// The named step, shared with `test` and `test-nemochonk`; it owns the run unless build.zig named it first.
+pub fn determinismStep(b: *std.Build, optimize: std.builtin.OptimizeMode) *std.Build.Step {
+    if (b.top_level_steps.get("test-nemochonk-metal-det-host")) |named| return &named.step;
+    const step = b.step("test-nemochonk-metal-det-host", "NemoChonk Metal determinism: replay/log order, DSA top-k order, every head");
+    step.dependOn(&determinismRun(b, optimize).step);
+    return step;
+}
+
+pub fn mlxFlags(b: *std.Build, metal_std: []const u8) [3][]const u8 {
+    return .{ b.fmt("-std={s}", .{metal_std}), "-fmetal-math-mode=safe", "-fmetal-math-fp32-functions=fast" };
+}
+
+fn compileMetallib(b: *std.Build, out_name: []const u8, sources: []const []const u8, dir: ?[]const u8, deps: []const []const u8, air_prefix: []const u8, flags: []const []const u8) std.Build.LazyPath {
     const link = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib", "-o" });
-    const out = link.addOutputFileArg(b.fmt("{s}.metallib", .{name}));
+    const out = link.addOutputFileArg(b.fmt("{s}.metallib", .{out_name}));
     for (sources) |src| {
         const cc = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metal" });
         cc.addArgs(flags);
-        for (metal_lists.kernel_deps) |dep| cc.addFileInput(b.path(dep));
+        if (dir) |d| cc.addPrefixedDirectoryArg("-I", b.path(d));
+        for (deps) |dep| cc.addFileInput(b.path(dep));
         cc.addArg("-c");
-        cc.addFileArg(b.path(src));
+        cc.addFileArg(b.path(if (dir) |d| b.fmt("{s}/{s}", .{ d, src }) else src));
         cc.addArg("-o");
-        link.addFileArg(cc.addOutputFileArg(b.fmt("{s}.air", .{std.fs.path.stem(src)})));
+        link.addFileArg(cc.addOutputFileArg(b.fmt("{s}{s}.air", .{ air_prefix, std.fs.path.stem(src) })));
     }
     return out;
+}
+
+pub fn metallib(b: *std.Build, name: []const u8, sources: []const []const u8, flags: []const []const u8) std.Build.LazyPath {
+    return compileMetallib(b, name, sources, null, &metal_lists.kernel_deps, "", flags);
 }
 
 pub fn kimiMetallib(b: *std.Build, flags: []const []const u8) std.Build.LazyPath {
-    const link = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib", "-o" });
-    const out = link.addOutputFileArg("kimi.metallib");
-    for (kimi_kernels) |name| {
-        const cc = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metal" });
-        cc.addArgs(flags);
-        cc.addPrefixedDirectoryArg("-I", b.path(kimi_dir));
-        for (metal_lists.kimi_deps) |dep| cc.addFileInput(b.path(dep));
-        cc.addArg("-c");
-        cc.addFileArg(b.path(b.fmt("{s}/{s}", .{ kimi_dir, name })));
-        cc.addArg("-o");
-        link.addFileArg(cc.addOutputFileArg(b.fmt("kimi_{s}.air", .{std.fs.path.stem(name)})));
-    }
-    return out;
+    return compileMetallib(b, "kimi", &kimi_kernels, kimi_dir, &metal_lists.kimi_deps, "kimi_", flags);
 }
 
 pub fn nemotronPackedMetallib(b: *std.Build, flags: []const []const u8) std.Build.LazyPath {
-    const link = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib", "-o" });
-    const out = link.addOutputFileArg("nemotron_packed.metallib");
-    for (nemotron_packed) |src| {
-        const cc = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metal" });
-        cc.addArgs(flags);
-        for (metal_lists.nemotron_packed_deps) |dep| cc.addFileInput(b.path(dep));
-        cc.addArg("-c");
-        cc.addFileArg(b.path(src));
-        cc.addArg("-o");
-        link.addFileArg(cc.addOutputFileArg(b.fmt("{s}.air", .{std.fs.path.stem(src)})));
-    }
-    return out;
+    return compileMetallib(b, "nemotron_packed", &nemotron_packed, null, &metal_lists.nemotron_packed_deps, "", flags);
 }
 
 pub fn embedded(b: *std.Build, lib: std.Build.LazyPath, file: []const u8) *std.Build.Module {
@@ -96,7 +99,7 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     const no_compiler: ?*std.Build.Step = if (shaders) null else &b.addFail("this program embeds compiled Metal shaders: install Xcode").step;
 
     // MLX's mx.fast.metal_kernel JIT: MTLCompileOptions mathMode safe, fp32 functions fast (the default), its...
-    const mlx_flags = [_][]const u8{ b.fmt("-std={s}", .{metal_std}), "-fmetal-math-mode=safe", "-fmetal-math-fp32-functions=fast" };
+    const mlx_flags = mlxFlags(b, metal_std);
     const lib = metallib(b, "tensorfold", &kernels, &mlx_flags);
     const lib_install = b.addInstallFile(lib, "lib/tensorfold.metallib");
     b.step("metallib", "Compile zig/kernels/metal into tensorfold.metallib").dependOn(&lib_install.step);
@@ -116,22 +119,15 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     counters_build.targets(b, target, optimize, metal, mods.sources, test_step);
 
     // The engines registry: the families this platform's binaries serve; the CLI reads it for models/info/pull.
-    const api = mods.engine.import_table.get("engine_api").?;
-    const engines = b.createModule(.{
-        .root_source_file = b.path("zig/src/native/metal.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "engine_api", .module = api }, .{ .name = "tensorfold", .module = mods.engine } },
-    });
-    engines.addImport("living", mods.living);
-    engines.addImport("kernel_sources", mods.sources);
-    engines.addImport("automatic_lanes", mods.engine.import_table.get("automatic_lanes").?);
-    inline for ([_][]const u8{ "inkling2_metal", "inkling2_exl3_metal", "inkling2_metal_ref", "inkling2_glue_plan", "inkling2_loop_plan", "inkling2_tree_plan", "inkling2_small_ops_plan" }) |name|
-        engines.addImport(name, mods.engine.import_table.get(name).?);
+    const attached = attachNativeEngines(b, target, optimize, mods, metal_std, &mlx_flags, shaders, no_shaders, test_step, no_compiler);
+    const api = attached.api;
+    const engines = attached.engines;
+    const kimi = attached.kimi;
+    const kimi_bytes = attached.kimi_bytes;
+    const nc_mod = attached.nc_mod;
+    const nc_bytes = attached.nc_bytes;
     // the served families read the engine version for the pair's identity exchange (`Pair.ready`'s fingerprint)
     engines.addOptions("build_options", build_options);
-    @import("speech_metal.zig").add(b, target, optimize, metal, engines, mods.lanes, metal_std, shaders, no_shaders, test_step, no_compiler);
     const qwen3_asr_build = @import("qwen3_asr_metal.zig");
     qwen3_asr_build.targets(b, target, optimize, metal, mods.sources, if (shaders) qwen3_asr_build.metallib(b, metal_std) else no_shaders, no_compiler);
 
@@ -154,40 +150,24 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
         step.dependOn(&b.addInstallArtifact(exe, .{}).step);
         if (no_compiler) |fail| step.dependOn(fail);
     }
-
-    // Kimi K3: the family module, its metallib, and its GPU check and benchmark programs.
-    const kimi_lib = kimiMetallib(b, &mlx_flags);
-    b.getInstallStep().dependOn(&b.addInstallFile(kimi_lib, "lib/kimi.metallib").step);
-    const kimi = kimiModule(b, target, optimize, metal, mods.engine, mods.lanes);
-    const kimi_bytes = embedded(b, if (shaders) kimi_lib else no_shaders, "kimi.metallib");
-    engines.addImport("kimi_k3", kimi);
-    engines.addImport("kimi_metallib", kimi_bytes);
-
-    // NemoChonk (Mistral 5 Nano): family module, metallib, and parity/bench tool.
-    const nc_build = @import("metal_nemochonk.zig");
-    const nc_lib = nc_build.metallib(b, &mlx_flags);
-    b.getInstallStep().dependOn(&b.addInstallFile(nc_lib, "lib/nemochonk.metallib").step);
-    const nc_mod = nc_build.module(b, target, optimize, metal, mods.engine, mods.lanes);
-    const nc_bytes = embedded(b, if (shaders) nc_lib else no_shaders, "nemochonk.metallib");
-    engines.addImport("nemochonk", nc_mod);
-    engines.addImport("nemochonk_metallib", nc_bytes);
-    @import("metal_muse_glimmer.zig").addTargets(b, target, optimize, metal, mods.engine, mods.lanes, engines, test_step, &mlx_flags, shaders, no_shaders, no_compiler);
     {
         const check_mod = b.createModule(.{
             .root_source_file = b.path("zig/tests/nemochonk/check.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "nemochonk", .module = nc_mod }, .{ .name = "nemochonk_metallib", .module = nc_bytes } },
+            .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "nemochonk", .module = nc_mod }, .{ .name = "nemochonk_metallib", .module = nc_bytes }, .{ .name = "lanes", .module = mods.lanes } },
         });
         const check_exe = b.addExecutable(.{ .name = "tf-nemochonk-check", .root_module = check_mod });
         b.installArtifact(check_exe);
         const check_step = b.step("tf-nemochonk-check", "NemoChonk-95B live parity check and throughput benchmark");
         check_step.dependOn(&b.addInstallArtifact(check_exe, .{}).step);
         if (no_compiler) |fail| check_step.dependOn(fail);
+        const nc_det = determinismStep(b, optimize);
         const nc_test_step = b.step("test-nemochonk", "NemoChonk host unit tests");
         const nc_run = b.addRunArtifact(b.addTest(.{ .root_module = nc_mod }));
         nc_test_step.dependOn(&nc_run.step);
+        nc_test_step.dependOn(nc_det);
         test_step.dependOn(&nc_run.step);
     }
     const kimi_programs = [_]struct { name: []const u8, path: []const u8, about: []const u8 }{
@@ -234,10 +214,6 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     });
     // The engine: kernel sources compiled at run time (MLX's options), the families, the lane core.
     const sources = mods.sources;
-    // Nemotron's packed kernels, compiled offline and embedded: the runtime fallback when this macOS's compiler...
-    const packed_lib = nemotronPackedMetallib(b, &mlx_flags);
-    b.getInstallStep().dependOn(&b.addInstallFile(packed_lib, "lib/nemotron_packed.metallib").step);
-    sources.addImport("nemotron_packed_metallib", embedded(b, if (shaders) packed_lib else no_shaders, "nemotron_packed.metallib"));
     const engine = mods.engine;
     // FlashNext's CPU contracts, with the family module's imports so the replay graph type-checks
     const flash_host = b.addTest(.{ .root_module = b.createModule(.{
@@ -405,7 +381,7 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     // The core lane, shared-context and Qwen3.8-27B programs and host tests.
     qwen27_build.targets(b, target, optimize, metal, sources, engine, lanes, mods.qwen27, test_step, build_options.createModule());
     core_checks.targets(b, target, optimize, metal, engine);
-    contract_build.metal(b, target, optimize, metal, engine, sources, kimi_bytes, test_step);
+    contract_build.metal(b, target, optimize, metal, engine, sources, kimi_bytes, nc_bytes, test_step);
     glm_checks.targets(b, target, optimize, metal, engine, sources, test_step);
     flashnext_checks.targets(b, target, optimize, metal, engine);
 
@@ -478,7 +454,15 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = engine })).step);
     const round_depth = b.addRunArtifact(b.addTest(.{ .root_module = engine, .filters = &.{"round_depth"} }));
     b.step("test-nemotron-round-depth-host", "Priced head depth, nonlanding levels and fixed-depth controls without devices").dependOn(&round_depth.step);
-    const llama_tests = b.addRunArtifact(b.addTest(.{ .root_module = engine, .filters = &.{ "families.llama.", "core.rope_llama3." } }));
+    const llama_host = b.createModule(.{
+        .root_source_file = b.path("zig/src/llama_host_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "lanes", .module = mods.lanes }, .{ .name = "kernel_sources", .module = mods.sources } },
+    });
+    llama_host.addImport("core", llama_host);
+    const llama_tests = b.addRunArtifact(b.addTest(.{ .root_module = llama_host, .filters = &.{ "families.llama.", "core.rope_llama3." } }));
     b.step("test-llama", "The Llama family's host tests: admission, Llama 3's rope, tied heads, MLX and int4 loading, no device").dependOn(&llama_tests.step);
     const lfm2_tests = b.addRunArtifact(b.addTest(.{ .root_module = engine, .filters = &.{"lfm2_moe"} }));
     b.step("test-lfm2", "The LFM2-MoE family's tests: config, draws, state and its shared rounds on this Mac's GPU").dependOn(&lfm2_tests.step);
@@ -509,7 +493,40 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     }
 }
 
-pub fn metalEngineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, draft_ids: *std.Build.Module) struct { metal: *std.Build.Module, lanes: *std.Build.Module, fabric: *std.Build.Module, sources: *std.Build.Module, engine: *std.Build.Module, living: *std.Build.Module, qwen27: qwen27_build.Shared } {
+const MetalEngineModules = struct { metal: *std.Build.Module, lanes: *std.Build.Module, fabric: *std.Build.Module, sources: *std.Build.Module, engine: *std.Build.Module, living: *std.Build.Module, qwen27: qwen27_build.Shared };
+const AttachedNativeEngines = struct { api: *std.Build.Module, engines: *std.Build.Module, kimi: *std.Build.Module, kimi_bytes: *std.Build.Module, nc_mod: *std.Build.Module, nc_bytes: *std.Build.Module };
+const inkling2_engine_imports = [_][]const u8{ "inkling2_metal", "inkling2_exl3_metal", "inkling2_metal_ref", "inkling2_glue_plan", "inkling2_loop_plan", "inkling2_tree_plan", "inkling2_small_ops_plan" };
+
+pub fn attachNativeEngines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mods: MetalEngineModules, metal_std: []const u8, flags: []const []const u8, shaders: bool, no_shaders: std.Build.LazyPath, test_step: ?*std.Build.Step, no_compiler: ?*std.Build.Step) AttachedNativeEngines {
+    const packed_lib = nemotronPackedMetallib(b, flags);
+    if (test_step != null) b.getInstallStep().dependOn(&b.addInstallFile(packed_lib, "lib/nemotron_packed.metallib").step);
+    mods.sources.addImport("nemotron_packed_metallib", embedded(b, if (shaders) packed_lib else no_shaders, "nemotron_packed.metallib"));
+    const api = mods.engine.import_table.get("engine_api").?;
+    const engines = b.createModule(.{ .root_source_file = b.path("zig/src/native/metal.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = mods.metal }, .{ .name = "engine_api", .module = api }, .{ .name = "tensorfold", .module = mods.engine } } });
+    engines.addImport("living", mods.living);
+    engines.addImport("kernel_sources", mods.sources);
+    engines.addImport("automatic_lanes", mods.engine.import_table.get("automatic_lanes").?);
+    inline for (inkling2_engine_imports) |name| engines.addImport(name, mods.engine.import_table.get(name).?);
+    @import("speech_metal.zig").add(b, target, optimize, mods.metal, engines, mods.lanes, metal_std, shaders, no_shaders, test_step, no_compiler);
+    const kimi_lib = kimiMetallib(b, flags);
+    if (test_step != null) b.getInstallStep().dependOn(&b.addInstallFile(kimi_lib, "lib/kimi.metallib").step);
+    const kimi = kimiModule(b, target, optimize, mods.metal, mods.engine, mods.lanes);
+    const kimi_bytes = embedded(b, if (shaders) kimi_lib else no_shaders, "kimi.metallib");
+    engines.addImport("kimi_k3", kimi);
+    engines.addImport("kimi_metallib", kimi_bytes);
+    const nc_build = @import("metal_nemochonk.zig");
+    const nc_lib = nc_build.metallib(b, flags);
+    if (test_step != null) b.getInstallStep().dependOn(&b.addInstallFile(nc_lib, "lib/nemochonk.metallib").step);
+    const nc_mod = nc_build.module(b, target, optimize, mods.metal, mods.engine, mods.lanes);
+    const nc_bytes = embedded(b, if (shaders) nc_lib else no_shaders, "nemochonk.metallib");
+    engines.addImport("nemochonk", nc_mod);
+    engines.addImport("nemochonk_metallib", nc_bytes);
+    if (test_step) |ts| @import("metal_muse_glimmer.zig").addTargets(b, target, optimize, mods.metal, mods.engine, mods.lanes, engines, ts, flags, shaders, no_shaders, no_compiler) else @import("metal_muse_glimmer.zig").addDist(b, target, mods.metal, mods.engine, mods.lanes, engines, flags);
+    if (test_step) |ts| @import("metal_glm_loop.zig").addTargets(b, target, optimize, mods.metal, mods.engine, mods.lanes, engines, ts, flags, shaders, no_shaders, no_compiler) else @import("metal_glm_loop.zig").addDist(b, target, mods.metal, mods.engine, mods.lanes, engines, flags);
+    return .{ .api = api, .engines = engines, .kimi = kimi, .kimi_bytes = kimi_bytes, .nc_mod = nc_mod, .nc_bytes = nc_bytes };
+}
+
+pub fn metalEngineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, draft_ids: *std.Build.Module) MetalEngineModules {
     const metal = b.createModule(.{
         .root_source_file = b.path("zig/src/metal/metal.zig"),
         .target = target,
@@ -560,7 +577,8 @@ pub fn metalEngineModules(b: *std.Build, target: std.Build.ResolvedTarget, optim
     engine.addImport("engram_hash_core", b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/engram_hash.zig"), .target = target, .optimize = optimize }));
     const dsv41_config = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/config.zig"), .target = target, .optimize = optimize });
     engine.addImport("config_number", dsv41_config);
-    engine.addImport("dsv41", b.createModule(.{ .root_source_file = b.addWriteFiles().add("dsv41_contract.zig", "pub const config = @import(\"config\");\n"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "config", .module = dsv41_config }} }));
+    const dsv41_non_bos_guard = b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/non_bos_guard.zig"), .target = target, .optimize = optimize });
+    engine.addImport("dsv41", b.createModule(.{ .root_source_file = b.addWriteFiles().add("dsv41_contract.zig", "pub const config = @import(\"config\");\npub const non_bos_guard = @import(\"non_bos_guard\");\n"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "config", .module = dsv41_config }, .{ .name = "non_bos_guard", .module = dsv41_non_bos_guard } } }));
     engine.addImport("exl3_quant", @import("exl3_quant.zig").engineModule(b, target, optimize, metal, sources, engine));
     @import("lfm3_metal.zig").addImports(b, engine); // the shared LFM3 admission's two imported names
     return .{ .metal = metal, .lanes = lanes, .fabric = fabric, .sources = sources, .engine = engine, .living = living, .qwen27 = qwen27_build.engineModules(b, target, metal, sources, engine) };
@@ -568,28 +586,15 @@ pub fn metalEngineModules(b: *std.Build, target: std.Build.ResolvedTarget, optim
 
 pub fn distMetalServer(b: *std.Build, target: std.Build.ResolvedTarget, draft_ids: *std.Build.Module, build_options: *std.Build.Step.Options, sdk: []const u8) *std.Build.Step.Compile {
     const m = metalEngineModules(b, target, .fast, draft_ids);
-    // the release binary embeds the same prebuilt packed-kernel metallib as the development build
-    const flags = [_][]const u8{ b.fmt("-std={s}", .{mlxMetalStd(b)}), "-fmetal-math-mode=safe", "-fmetal-math-fp32-functions=fast" };
-    m.sources.addImport("nemotron_packed_metallib", embedded(b, nemotronPackedMetallib(b, &flags), "nemotron_packed.metallib"));
     // An explicit deployment target is a cross-build even on macOS. Supply the SDK search paths.
     m.metal.addSystemFrameworkPath(b.graph.cwdRelativePath(b.pathJoin(&.{ sdk, "System/Library/Frameworks" })));
     m.metal.addLibraryPath(b.graph.cwdRelativePath(b.pathJoin(&.{ sdk, "usr/lib" })));
     m.metal.addSystemIncludePath(b.graph.cwdRelativePath(b.pathJoin(&.{ sdk, "usr/include" })));
-    const api = m.engine.import_table.get("engine_api").?;
-    const engines = b.createModule(.{ .root_source_file = b.path("zig/src/native/metal.zig"), .target = target, .optimize = .fast, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = m.metal }, .{ .name = "engine_api", .module = api }, .{ .name = "tensorfold", .module = m.engine } } });
-    engines.addImport("living", m.living);
-    engines.addImport("kernel_sources", m.sources);
-    engines.addImport("automatic_lanes", m.engine.import_table.get("automatic_lanes").?);
-    inline for ([_][]const u8{ "inkling2_metal", "inkling2_exl3_metal", "inkling2_metal_ref", "inkling2_glue_plan", "inkling2_loop_plan", "inkling2_tree_plan", "inkling2_small_ops_plan" }) |name|
-        engines.addImport(name, m.engine.import_table.get(name).?);
+    const metal_std = mlxMetalStd(b);
+    const flags = mlxFlags(b, metal_std);
     const no_shaders = b.addWriteFiles().add("empty.metallib", "");
-    @import("speech_metal.zig").add(b, target, .fast, m.metal, engines, m.lanes, mlxMetalStd(b), true, no_shaders, null, null);
-    engines.addImport("kimi_k3", kimiModule(b, target, .fast, m.metal, m.engine, m.lanes));
-    engines.addImport("kimi_metallib", embedded(b, kimiMetallib(b, &flags), "kimi.metallib"));
-    engines.addImport("nemochonk", @import("metal_nemochonk.zig").module(b, target, .fast, m.metal, m.engine, m.lanes));
-    engines.addImport("nemochonk_metallib", embedded(b, @import("metal_nemochonk.zig").metallib(b, &flags), "nemochonk.metallib"));
-    @import("metal_muse_glimmer.zig").addDist(b, target, m.metal, m.engine, m.lanes, engines, &flags);
-    return metal_server.nativeServer(b, target, .fast, m.metal, m.engine, m.living, api, engines, build_options, null, null);
+    const attached = attachNativeEngines(b, target, .fast, m, metal_std, &flags, true, no_shaders, null, null);
+    return metal_server.nativeServer(b, target, .fast, m.metal, m.engine, m.living, attached.api, attached.engines, build_options, null, null);
 }
 
 pub const kimiModule = @import("metal_kimi.zig").module;

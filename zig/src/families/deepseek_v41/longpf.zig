@@ -30,6 +30,11 @@ pub fn lazyEnv() !bool {
     return @import("sys").environment.read(bool, "TF_DSV41_STREAM_LAZY", false);
 }
 
+/// Served default: keep long-prompt stream top-k scratch lazy unless TF_DSV41_STREAM_LAZY=0.
+pub fn lazyFor() !bool {
+    return @import("sys").environment.read(bool, "TF_DSV41_STREAM_LAZY", true);
+}
+
 /// The on-demand scratch: the plan's size for it, and its buffer while a prompt holds it.
 pub const Lazy = struct { bytes: u64, buf: ?cuda.DeviceBuffer = null, allocs: u64 = 0 };
 
@@ -162,6 +167,7 @@ pub fn window(s: *State, gpa: std.mem.Allocator, r: *run.Runner, k: anytype, sta
     if (k) |kx| if (kx.blocks.items.len > 0) for (cs) |*c| if (readsExchange(c)) try guardBlocks(gpa, r, kx, c);
     if (s.lazy) |*z| if (z.buf == null and names(cs, lazy_role)) try acquire(z, r);
     const p = r.prof;
+    errdefer r.dropForks();
     if (p) |x| x.beginPrefill();
     for (cs) |*c| {
         if (p) |x| try x.before(r.stream, c);
@@ -173,6 +179,8 @@ pub fn window(s: *State, gpa: std.mem.Allocator, r: *run.Runner, k: anytype, sta
         try r.issue(c);
         if (p) |x| try x.after(r.stream);
     }
+    // a short segment forks L2 prefetches: left open, the next capture past their row limit waits on uncaptured work
+    try r.join();
     if (p) |x| try x.end(r.stream);
 }
 

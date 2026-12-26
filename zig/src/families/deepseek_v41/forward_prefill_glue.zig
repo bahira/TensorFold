@@ -42,23 +42,25 @@ pub fn runPositions(f: *Forward, r: *run.Runner, c: *const calls.Call) !void {
     for (m.segs, m.row0) |sg, r0| try k.positions(@intCast(sg.start), @intCast(sg.ids.len), pos, mpos + 8 * r0, lo);
 }
 
-/// ced_stash (`store`): a segment's last rows into the ring at row p % ring; ced_load: ring rows back to rows 0 .. n.
+/// ced_stash (`store`): a segment's last rows into the ring at row p % rows; ced_load: ring rows back to rows 0 .. n.
 pub fn stashCopy(f: *Forward, r: *run.Runner, c: *const calls.Call, store: bool) !void {
     const p = f.slot.pending orelse return error.BadGlue;
     if (f.pf_stash) |h| try h.run(h.ctx); // the ring holds this slot's rows (slots.zig swaps it lazily)
     const x = c.args;
     if (x.len != 2 * ced.roles.len) return error.BadGlue;
-    const k: u64 = @min(p.n, ced.ring);
+    // the ring's rows: ced.ring, or the cone's under TF_DSV41_PREFILL=cone (block.Options.stash_rows)
+    const R = dim(x[ced.roles.len].arg.t, 0);
+    const k: u64 = @min(p.n, R);
     const a0: u64 = p.start + p.n - k;
     var sp: [2]ced.Span = undefined;
     for (0..ced.roles.len) |j| {
         const t = x[j].arg.t;
         const rg = x[ced.roles.len + j].arg.t;
         const row = dim(t, 1) * buffers.dtSize(t.dt);
-        if (dim(rg, 1) * buffers.dtSize(rg.dt) != row or ld(t) != dim(t, 1) or dim(rg, 0) != ced.ring) return error.BadGlue;
+        if (dim(rg, 1) * buffers.dtSize(rg.dt) != row or ld(t) != dim(t, 1) or dim(rg, 0) != R) return error.BadGlue;
         const ta = try r.tensorAddr(t);
         const ra = try r.tensorAddr(rg);
-        for (ced.spans(a0, a0 + k, &sp)) |s| {
+        for (ced.spansOf(a0, a0 + k, @intCast(R), &sp)) |s| {
             const tr = ta + (a0 - p.start + s.at) * row;
             const rr = ra + @as(u64, s.row) * row;
             if (store) try copy(r, rr, tr, s.n * row) else try copy(r, tr, rr, s.n * row);
@@ -195,6 +197,10 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
         return copy(r, buf + bytesOf(carry), try r.tensorAddr(x[1].arg.t), bytesOf(x[1].arg.t));
     }
     if (eql(u8, step, "stream_merge")) return longpf.merge(&st.long, f.gpa, r, c);
+    if (eql(u8, step, "select_gather")) {
+        const part = x[0].arg.t;
+        return f.comm.allGather(try r.tensorAddr(part), try r.tensorAddr(x[1].arg.t), numel(part), .i32, r.stream.handle);
+    }
     // TF_DSV41_PF_TBO: A's ratio-2 carry into the slot at its layer's end; the pair's closing join has nothing to run
     if (eql(u8, step, "copy_rows")) return copy(r, try r.tensorAddr(x[1].arg.t), try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t));
     if (eql(u8, step, "tbo_join")) return;
@@ -203,7 +209,10 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
     if (eql(u8, step, "ced_stash") or eql(u8, step, "ced_load")) return stashCopy(f, r, c, eql(u8, step, "ced_stash"));
     if (eql(u8, step, "zeros")) return zero(r, try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t));
     if (eql(u8, step, "image_keep")) return (try hooks.vision()).keep(f, r, c);
-    if (eql(u8, step, "image_split") or eql(u8, step, "image_merge")) return (try hooks.vision()).split(f, r, c, eql(u8, step, "image_merge"));
+    if (eql(u8, step, "image_split") or eql(u8, step, "image_merge")) {
+        if (f.opts.non_bos_guard and eql(u8, step, "image_split") and r.addressOf("w.guard.text_pos") != null) try @import("cuda_non_bos_guard.zig").textPositions(f, r);
+        return (try hooks.vision()).split(f, r, c, eql(u8, step, "image_merge"));
+    }
     if (eql(u8, step, "gm_ticket_again")) return zero(r, try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t)); // vision.moe's text call: the same layer
     if (eql(u8, step, "cand_keys")) {
         const blocks = x[0].arg.t;
@@ -267,6 +276,7 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
         const act = x[2].arg.t;
         return k.swiglu(try r.tensorAddr(g), ld(g), try r.tensorAddr(u), ld(u), try r.tensorAddr(act), ld(act), dim(g, 0), dim(g, 1), @floatCast(x[3].arg.f));
     }
+    if (eql(u8, step, "ssd_ensure_prefill")) return @import("ssd_expert_cuda.zig").gluePrefill(f, r, c);
     if (eql(u8, step, "moe_sum")) {
         // bf16(routed + shared): one RNE of the fp32 sum; no shared expert: the routed partial's cast
         const routed = x[0].arg.t;

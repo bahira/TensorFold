@@ -38,6 +38,16 @@ __device__ __forceinline__ void cp16z(void* dst, const void* src, bool read) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem(dst)), "l"(src), "r"(read ? 16 : 0));
 }
 
+__device__ __forceinline__ float4 ldcs_f4(const float* p) {
+    float4 v;
+    asm("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];\n" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void stcs_f4(float* p, float4 v) {
+    asm("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};\n" ::"l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+}
+
 __device__ __forceinline__ void cp8(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(smem(dst)), "l"(src));
 }
@@ -49,6 +59,14 @@ __device__ __forceinline__ void cp8z(void* dst, const void* src, bool read) {
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(smem(dst)), "l"(src));
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+// One bulk copy that counts its bytes toward the mbarrier transaction the caller armed at bar (arrive.expect_tx).
+__device__ __forceinline__ void cp_bulk_tx(void* dst, const void* src, uint32_t bytes, uint32_t bar) {
+    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                 :: "r"(smem(dst)), "l"(src), "r"(bytes), "r"(bar) : "memory");
+}
+#endif
 
 __device__ __forceinline__ uint4 ld_nc(const uint4* p) {
     uint4 r;

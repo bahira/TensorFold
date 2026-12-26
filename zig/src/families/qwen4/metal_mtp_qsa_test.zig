@@ -163,8 +163,8 @@ test "Qwen4 shaders: buffer slot audit, fp contract off, TG SRAM budgets, and ze
     try t.expectEqual(@as(usize, 80), @sizeOf(coupled.VerifyResult));
 }
 
-test "Qwen4 env flags: default off, strict 0/1 admission, invalid values refused" {
-    try t.expectEqual(false, try mtp.parseRequested(null));
+test "Qwen4 env flags: MTP chain default on, split-K default off, strict 0/1 admission, invalid values refused" {
+    try t.expectEqual(true, try mtp.parseRequested(null));
     try t.expectEqual(false, try mtp.parseRequested("0"));
     try t.expectEqual(true, try mtp.parseRequested("1"));
     try t.expectEqual(false, try splitk.parseRequested(null));
@@ -185,7 +185,8 @@ test "Qwen4 MTP chain planner and 4-pipeline recording encoder: ABI, barriers, a
     try t.expectEqual(plan.scratch.verify_result_off + 12, plan.scratch.status_off);
     try t.expectEqual(plan.scratch.verify_result_off + 16, plan.scratch.draft_tokens_off);
     try t.expectError(error.MtpInvalidDepth, mtp.ChainPlan.init(.{ .depth = 0, .hidden = 64, .inter = 64, .wide = 256, .streams = 4, .vocab = 64, .num_experts = 8, .top_k = 2 }));
-    try t.expectError(error.MtpInvalidDepth, mtp.ChainPlan.init(.{ .depth = 8, .hidden = 64, .inter = 64, .wide = 256, .streams = 4, .vocab = 64, .num_experts = 8, .top_k = 2 }));
+    try t.expectError(error.MtpInvalidDepth, mtp.ChainPlan.init(.{ .depth = 16, .hidden = 64, .inter = 64, .wide = 256, .streams = 4, .vocab = 64, .num_experts = 8, .top_k = 2 }));
+    _ = try mtp.ChainPlan.init(.{ .depth = 15, .hidden = 64, .inter = 64, .wide = 256, .streams = 4, .vocab = 64, .num_experts = 8, .top_k = 2 });
     try t.expectError(error.MtpStepOutOfBounds, plan.embedArgs(7));
 
     var libs: usize = 0;
@@ -315,6 +316,12 @@ test "Qwen4 MTP route and down_combine: 0-ULP parity with mtp_host and fail-clos
         .{ .h = 64, .inter = 128, .streams = 4, .ne = 16, .tk = 8, .fold = 1, .inj = 1, .rm = 1 },
         .{ .h = 19, .inter = 73, .streams = 2, .ne = 7, .tk = 3, .fold = 1, .inj = 0, .rm = 0 },
         .{ .h = 32, .inter = 24, .streams = 1, .ne = 4, .tk = 1, .fold = 0, .inj = 0, .rm = 0 },
+        .{ .h = 19, .inter = 73, .streams = 1, .ne = 7, .tk = 3, .fold = 1, .inj = 1, .rm = 0 },
+        .{ .h = 19, .inter = 73, .streams = 8, .ne = 7, .tk = 3, .fold = 1, .inj = 1, .rm = 0 },
+        .{ .h = 19, .inter = 73, .streams = 16, .ne = 7, .tk = 3, .fold = 1, .inj = 1, .rm = 0 },
+        .{ .h = 19, .inter = 73, .streams = 32, .ne = 7, .tk = 3, .fold = 1, .inj = 1, .rm = 1 },
+        .{ .h = 19, .inter = 73, .streams = 64, .ne = 7, .tk = 3, .fold = 1, .inj = 1, .rm = 0 },
+        .{ .h = 19, .inter = 73, .streams = 64, .ne = 7, .tk = 3, .fold = 1, .inj = 1, .rm = 1 },
     };
     for (cases) |c| {
         const acts = try t.allocator.alloc(u16, c.tk * c.inter);

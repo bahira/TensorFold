@@ -17,6 +17,7 @@ pub const CudaRecord = struct {
 const target = @import("registry_target.zig");
 pub const TargetDecision = target.TargetDecision;
 pub const targetDecision = target.targetDecision;
+pub const clefSymbol = @import("clef_cuda_records.zig").symbol;
 pub const none: [limits.sms.len]U = @splat(.{ .regs = 0, .static = 0 });
 const group_symbol = "_ZN12tf_qmm_group12group_kernelILi64ELi16ELi64ELi1ELi4ELi8ELb0ELb0ELb0ELb0EEEvPK13__nv_bfloat16PKfNS_5PartsEiiiii";
 const gemv_symbol = "_ZN12tf_lane_gemv11gemv_kernelILi64ELi64ELi8EEEvPK13__nv_bfloat16PKfNS_4PartEiii";
@@ -294,6 +295,8 @@ pub fn checkCuda(a: std.mem.Allocator, list: []const CudaRecord, quiet: bool) !u
 }
 /// Metal pipelines as the engine launches them; tg_memory is the most any chip reflects, m1 and m2 the compiled limits.
 pub const metal = joins.metal_before ++ [_]M{
+    .{ .name = "nemochonk wide read_norm nc_wide_read_norm_fast", .threads = 256, .tg_memory = 64, .reserved = 256 },
+    .{ .name = "nemochonk wide write_read nc_wide_write_read_fast", .threads = 256, .tg_memory = 64, .reserved = 256 },
     .{ .name = "qwen3 heads q3_head_norm", .threads = 128, .tg_memory = 16, .offline = false },
     .{ .name = "contract masked values tf_masked_control", .threads = 32, .tg_memory = 0, .reserved = 32 },
     .{ .name = "softmax tf_softmax_bf16", .threads = 1024, .tg_memory = 256, .m1 = 1024, .m2 = 1024 },
@@ -466,6 +469,7 @@ pub const metal = joins.metal_before ++ [_]M{
     .{ .name = "drama3 codec c_snake", .threads = 256, .tg_memory = 0, .reserved = 256 },
     .{ .name = "drama3 codec c_dwconv7", .threads = 256, .tg_memory = 0, .reserved = 256 },
     .{ .name = "drama3 codec c_copy", .threads = 256, .tg_memory = 0, .reserved = 256 },
+    .{ .name = "nemochonk gdp dec_fast nc_gdp_dec_fast", .threads = 512, .tg_memory = 6784, .reserved = 512 },
 };
 /// Gate 5's planted Metal controls: a launch past M1/M2's compiled limit (#708's class), 36 KiB of threadgroup memory.
 pub const metal_controls = [_]M{

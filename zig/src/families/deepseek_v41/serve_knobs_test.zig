@@ -12,6 +12,8 @@ const Config = @import("config.zig").Config;
 // CED replay's programs on the same emitter (TF_DSV41_PREFILL=replay)
 test {
     _ = @import("ced_test.zig");
+    _ = @import("cone.zig");
+    _ = @import("cone_test.zig");
     _ = @import("multi_test.zig");
     _ = @import("pf4k_test.zig");
     _ = @import("pfovl_test.zig");
@@ -82,6 +84,10 @@ test "serve knob readers: PF_DENSE modes, prefill rows, prefetch ahead, prefill 
     try testing.expectEqual(@as(?u32, 1024), try pk.prefillRows(&Fake.get));
     try testing.expect((try pk.prefetchAhead(&Fake.get)));
     try testing.expectEqual(pk.PrefillMode.replay, try pk.prefillMode(&Fake.get));
+    Fake.pairs = &.{.{ "TF_DSV41_PREFILL", "cone" }};
+    try testing.expectEqual(pk.PrefillMode.cone, try pk.prefillMode(&Fake.get));
+    Fake.pairs = &.{.{ "TF_DSV41_PREFILL", "suffix" }};
+    try testing.expectError(error.InvalidEnvironment, pk.prefillMode(&Fake.get));
     Fake.pairs = &.{ .{ "TF_DSV41_PF_DENSE", "fused" }, .{ "TF_DSV41_PF_DENSE_CFG", "3,16" } };
     const p = (try pk.pfDense(aa, testing.io, &Fake.get)).?;
     try testing.expectEqual(@as(?[2]u32, .{ 3, 16 }), p.override);
@@ -277,4 +283,239 @@ test "float linear projections are opt-in" {
     Fake.pairs = &.{.{ "TF_DSV41_FLOAT_LINEAR", " 1 " }};
     try testing.expect((try pk.floatLinear(&Fake.get)));
     Fake.pairs = &.{};
+}
+
+test "the prefill mode joins the TP settings agreement: cuda_model sets family_settings from prefillMode after fromEnv" {
+    const t = std.testing;
+    const src = @embedFile("cuda_model.zig");
+    const from_env = std.mem.indexOf(u8, src, "m.tcfg = if (o.place) |p| try p.config() else try tp.Config.fromEnv();") orelse return error.TestUnexpectedResult;
+    const mode = std.mem.indexOf(u8, src, "const prefill_mode = try @import(\"serve_knobs.zig\").prefillModeFor(") orelse return error.TestUnexpectedResult;
+    const set = std.mem.indexOf(u8, src, "m.tcfg.family_settings = switch (prefill_mode)") orelse return error.TestUnexpectedResult;
+    const open = std.mem.indexOf(u8, src, "m.session.open(&m.driver, m.tcfg, image)") orelse return error.TestUnexpectedResult;
+    try t.expect(from_env < mode and mode < set and set < open);
+    try t.expect(std.mem.indexOf(u8, src, "\"TF_DSV41_PREFILL=\" ++ @tagName(md)") != null);
+    try t.expect(std.mem.indexOf(u8, src, ".full => \"\"") != null);
+}
+
+test "bit-exact served TTFT defaults: cone, pfDense, gm_v2, prefetchAhead respect EXL3 gating and opt-outs" {
+    const gm2 = @import("gm2pf.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var w = try widths(aa);
+    Fake.pairs = &.{};
+    defer Fake.pairs = &.{};
+    // Unset: EXL3 enables fused dense prefill, x3gm v2 (.one), exact cone prefill, and Engram prefetch-ahead
+    try testing.expect((try pk.pfDenseFor(aa, testing.io, &Fake.get, .exl3)) != null);
+    try testing.expectEqual(knob_types.GmMode.one, try gm2.modeFor(&Fake.get, .exl3, &w));
+    try testing.expect(try pk.prefetchAheadDefault(&Fake.get));
+    try testing.expectEqual(pk.PrefillMode.cone, try pk.prefillModeFor(&Fake.get, true, .verify, false, false, false));
+    // Release FP8 keeps EXL3-only knobs off by default so release admission never trips BadKnob
+    try testing.expect((try pk.pfDenseFor(aa, testing.io, &Fake.get, .release_fp8)) == null);
+    try testing.expectEqual(knob_types.GmMode.off, try gm2.modeFor(&Fake.get, .release_fp8, &w));
+    // Unsupported expert width disables default gm_v2 cleanly
+    try w.gm.put(aa, 0, .{ 1 << 12, 1 << 12 });
+    try testing.expectEqual(knob_types.GmMode.off, try gm2.modeFor(&Fake.get, .exl3, &w));
+    // Incompatible flags fall back auto prefill mode to .full (never tripping cone refusal); PF_4K now keeps .cone
+    try testing.expectEqual(pk.PrefillMode.full, try pk.prefillModeFor(&Fake.get, false, .verify, false, false, false));
+    try testing.expectEqual(pk.PrefillMode.full, try pk.prefillModeFor(&Fake.get, true, .prefill, false, false, false));
+    try testing.expectEqual(pk.PrefillMode.cone, try pk.prefillModeFor(&Fake.get, true, .verify, true, false, false));
+    try testing.expectEqual(pk.PrefillMode.full, try pk.prefillModeFor(&Fake.get, true, .verify, false, true, false));
+    try testing.expectEqual(pk.PrefillMode.full, try pk.prefillModeFor(&Fake.get, true, .verify, false, false, true));
+    // Wide auto-3840 encoder workspace and GU2 defaults respect mode, format, and explicit opt-outs
+    try testing.expectEqual(@as(u32, 3840), pk.widePrefillRows(&Fake.get, .exl3, .one, .cone, false, null));
+    try testing.expectEqual(@as(u32, 3840), pk.widePrefillRows(&Fake.get, .exl3, .one, .replay, false, null));
+    try testing.expectEqual(@as(u32, 0), pk.widePrefillRows(&Fake.get, .exl3, .one, .full, false, null));
+    try testing.expectEqual(@as(u32, 0), pk.widePrefillRows(&Fake.get, .exl3, .off, .cone, false, null));
+    try testing.expectEqual(@as(u32, 0), pk.widePrefillRows(&Fake.get, .exl3, .one, .cone, false, 2048));
+    try testing.expectEqual(@as(u32, 4096), pk.widePrefillRows(&Fake.get, .exl3, .one, .cone, true, null));
+    try testing.expect(try pk.gmGu2For(&Fake.get, .one));
+    try testing.expect(!try pk.gmGu2For(&Fake.get, .off));
+    try testing.expect(!try pk.gmGu2For(&Fake.get, .split));
+    Fake.pairs = &.{ .{ "TF_DSV41_PF_4K", "0" }, .{ "TF_DSV41_GM_GU2", "0" } };
+    try testing.expectEqual(@as(u32, 0), pk.widePrefillRows(&Fake.get, .exl3, .one, .cone, false, null));
+    try testing.expect(!try pk.gmGu2For(&Fake.get, .one));
+    // Explicit opt-outs win over defaults
+    Fake.pairs = &.{
+        .{ "TF_DSV41_PF_DENSE", "0" },
+        .{ "TF_DSV41_GM_V2", "0" },
+        .{ "TF_DSV41_PREFETCH_AHEAD", "0" },
+        .{ "TF_DSV41_PREFILL", "full" },
+    };
+    try testing.expect((try pk.pfDenseFor(aa, testing.io, &Fake.get, .exl3)) == null);
+    try testing.expectEqual(knob_types.GmMode.off, try gm2.modeFor(&Fake.get, .exl3, &w));
+    try testing.expect(!(try pk.prefetchAheadDefault(&Fake.get)));
+    try testing.expectEqual(pk.PrefillMode.full, try pk.prefillModeFor(&Fake.get, true, .verify, false, false, false));
+    // Explicit EXL3-only knobs on release_fp8 still parse as on so cuda_format.checkKnobs refuses them
+    Fake.pairs = &.{ .{ "TF_DSV41_PF_DENSE", "fused" }, .{ "TF_DSV41_GM_V2", "1" } };
+    try testing.expect((try pk.pfDenseFor(aa, testing.io, &Fake.get, .release_fp8)) != null);
+    try testing.expectEqual(knob_types.GmMode.one, try gm2.modeFor(&Fake.get, .release_fp8, &w));
+    // Combined bit-exact defaults (cone + pfDense + gm_v2 + split KV) emit valid encoder and decoder programs
+    const cfg: Config = .{};
+    var w_ok = try widths(aa);
+    const pfd_def = knob_types.PfDense{};
+    const opts: block.Options = .{
+        .world = 2,
+        .rank = 0,
+        .pfd = &pfd_def,
+        .gm_v2 = .one,
+        .stash_rows = try @import("cone.zig").ring(&cfg),
+        .pool = .{ .comp_pages = 256, .ik_pages = 256, .pts = 160, .split = true },
+    };
+    var enc_layers: [21]u32 = undefined;
+    for (&enc_layers, 0..) |*l, i| l.* = @intCast(i);
+    var dec_layers: [20]u32 = undefined;
+    for (&dec_layers, 0..) |*l, i| l.* = @intCast(20 + i);
+    const enc_cs = try bp.emitReplay(aa, &cfg, &w_ok, opts, &enc_layers, 2048, 0, .encoder);
+    const dec_cs = try bp.emitCone(aa, &cfg, &w_ok, opts, &dec_layers, 1072, 32768 - 1072, 32768 - 2672);
+    try testing.expect(enc_cs.len > 0 and dec_cs.len > 0);
+}
+
+test "spark_b staged config with own_prefill=false and unset prefill env agrees on full and passes refuseUnsupported" {
+    const sys_env = @import("sys").env;
+    const cuda_stage = @import("cuda_stage.zig");
+    const pf = @import("forward_prefill.zig");
+    const names = [_][:0]const u8{
+        "TF_DSV41_PREFILL",
+        "TF_DSV41_OWN_PREFILL",
+        "TF_DSV41_PROMPT_TAIL",
+        "TF_DSV41_PF_4K",
+        "TF_DSV41_PF_TBO",
+        "TF_DSV41_BRANCHES",
+    };
+    for (names) |name| _ = sys_env.unsetenv(name);
+    defer for (names) |name| {
+        _ = sys_env.unsetenv(name);
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const cfg: Config = .{};
+    const w = try widths(aa);
+    const opts = @import("cuda_model.zig").Options{
+        .stage_rank = .spark_b,
+        .drafts = false,
+        .own_prefill = false,
+    };
+    try cuda_stage.validateOptions(opts);
+    const startup_mode = try pk.prefillModeFor(
+        &pk.env,
+        opts.own_prefill,
+        try pk.promptTail(&pk.env),
+        try pk.pf4k(&pk.env),
+        try pk.pfTbo(&pk.env),
+        cuda_stage.isStaged(opts),
+    );
+    try testing.expectEqual(pk.PrefillMode.full, startup_mode);
+    const backbone = try cuda_stage.backboneLayers(aa, &cfg, opts);
+    var f = @import("forward.zig").Forward.init(aa, &cfg, &w, .{ .world = 1, .rank = 0 }, undefined, undefined);
+    var state: pf.State = .{};
+    f.prefill_state = &state;
+    cuda_stage.configureForward(&f, backbone, opts);
+    try @import("serve_knobs_apply.zig").applyFor(&f, aa, testing.io, 0, opts.own_prefill);
+    try testing.expectEqual(startup_mode, pf.state(&f).mode);
+    try pf.refuseUnsupported(&f, opts.own_prefill, try pk.promptTail(&pk.env));
+    // Also verify legacy apply() respects f.stage_rank when called directly on a spark_b forward.
+    try @import("serve_knobs_apply.zig").apply(&f, aa, testing.io, 0);
+    try testing.expectEqual(pk.PrefillMode.full, pf.state(&f).mode);
+}
+
+test "TF_DSV41_INDEX_TP_SHARD: default on for TP>1, shards streamed indexer rows across ranks bit-exactly" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    Fake.pairs = &.{};
+    defer Fake.pairs = &.{};
+    // Knob default: on for world > 1, off for world == 1, explicit opt-out and validation
+    try testing.expect(!(try pk.indexTpShardFor(&Fake.get, 1)));
+    try testing.expect(try pk.indexTpShardFor(&Fake.get, 2));
+    Fake.pairs = &.{.{ "TF_DSV41_INDEX_TP_SHARD", "0" }};
+    try testing.expect(!(try pk.indexTpShardFor(&Fake.get, 2)));
+    Fake.pairs = &.{.{ "TF_DSV41_INDEX_TP_SHARD", "1" }};
+    try testing.expect(!(try pk.indexTpShardFor(&Fake.get, 1)));
+    try testing.expect(try pk.indexTpShardFor(&Fake.get, 2));
+    Fake.pairs = &.{.{ "TF_DSV41_INDEX_TP_SHARD", "yes" }};
+    try testing.expectError(error.InvalidEnvironment, pk.indexTpShardFor(&Fake.get, 2));
+    Fake.pairs = &.{};
+
+    const cfg: Config = .{};
+    var w = try widths(aa);
+    const layers = [_]u32{ 0, 1, 2, 3 };
+    const start: i64 = 65536;
+    const n: i64 = 2048;
+    const h: i64 = 1024;
+    const qi_row_bytes: i64 = @as(i64, cfg.index_heads) * cfg.index_dim * 2;
+    const w_row_bytes: i64 = @as(i64, cfg.index_heads) * 4;
+
+    const base_o: block.Options = .{ .world = 2, .limit = 1 << 20, .rope_rows = (1 << 20) + 4096, .index_tp_shard = true };
+    var o0 = base_o;
+    o0.rank = 0;
+    var o1 = base_o;
+    o1.rank = 1;
+    const cs0 = try bp.emitPrefill(aa, &cfg, &w, o0, &layers, n, start, false);
+    const cs1 = try bp.emitPrefill(aa, &cfg, &w, o1, &layers, n, start, false);
+
+    // Count _stream rows and select_gather on both ranks
+    const Stats = struct {
+        stream_rows: i64 = 0,
+        min_qi_off: i64 = std.math.maxInt(i64),
+        min_w_off: i64 = std.math.maxInt(i64),
+        gathers: usize = 0,
+        has_r1_pos: bool = false,
+        fn scan(cs: []const calls.Call, expected_r1_pos: i64) @This() {
+            var s: @This() = .{};
+            for (cs) |c| {
+                if (c.triton and std.mem.eql(u8, c.name, "_stream")) {
+                    s.stream_rows += c.grid[0];
+                    for (c.args) |x| {
+                        if (std.mem.eql(u8, x.name, "QI")) s.min_qi_off = @min(s.min_qi_off, x.arg.t.offset);
+                        if (std.mem.eql(u8, x.name, "W")) s.min_w_off = @min(s.min_w_off, x.arg.t.offset);
+                    }
+                }
+                if (c.glue and std.mem.eql(u8, c.name, "glue.select_gather")) {
+                    s.gathers += 1;
+                }
+                if (c.glue and std.mem.eql(u8, c.name, "glue.block_pos")) {
+                    if (c.args[1].arg.i == expected_r1_pos) s.has_r1_pos = true;
+                }
+            }
+            return s;
+        }
+    };
+    const s0 = Stats.scan(cs0, start + h);
+    const s1 = Stats.scan(cs1, start + h);
+    // Layer 0 is the full index layer in layers[0..4]; each rank computes exactly h = n/2 rows + 1 all-gather
+    try testing.expectEqual(h, s0.stream_rows);
+    try testing.expectEqual(h, s1.stream_rows);
+    try testing.expectEqual(@as(i64, 0), s0.min_qi_off);
+    try testing.expectEqual(@as(i64, 0), s0.min_w_off);
+    try testing.expectEqual(h * qi_row_bytes, s1.min_qi_off);
+    try testing.expectEqual(h * w_row_bytes, s1.min_w_off);
+    try testing.expect(s1.has_r1_pos);
+    try testing.expectEqual(@as(usize, 1), s0.gathers);
+    try testing.expectEqual(@as(usize, 1), s1.gathers);
+
+    // Fallback when disabled, world==1, or ragged row count (not divisible by 16 * world)
+    var o_off = o0;
+    o_off.index_tp_shard = false;
+    const cs_off = try bp.emitPrefill(aa, &cfg, &w, o_off, &layers, n, start, false);
+    const s_off = Stats.scan(cs_off, start + h);
+    try testing.expectEqual(n, s_off.stream_rows);
+    try testing.expectEqual(@as(usize, 0), s_off.gathers);
+
+    const cs_rag = try bp.emitPrefill(aa, &cfg, &w, o0, &layers, 2000, start, false);
+    const s_rag = Stats.scan(cs_rag, start + 1000);
+    try testing.expectEqual(@as(i64, 2000), s_rag.stream_rows);
+    try testing.expectEqual(@as(usize, 0), s_rag.gathers);
+
+    // Verify L.ix.sel_part size is identical across rank 0 and rank 1 buffer plans
+    const buffers = @import("buffers.zig");
+    var p0: buffers.Plan = .{ .a = aa };
+    var p1: buffers.Plan = .{ .a = aa };
+    try p0.add(cs0);
+    try p1.add(cs1);
+    const want_part: u64 = @intCast(h * cfg.index_topk * 4);
+    try testing.expectEqual(want_part, p0.sizes.get("L.ix.sel_part").?);
+    try testing.expectEqual(want_part, p1.sizes.get("L.ix.sel_part").?);
 }

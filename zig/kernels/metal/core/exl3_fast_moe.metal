@@ -1,56 +1,29 @@
-// Pure Metal 3.2 EXL3 routed MoE: gate+up route expander, 16-col direct, and V4 indirect-bucketed W=8 MoE.
+// Pure Metal 3.2 EXL3 routed MoE: 16-col direct and V4 indirect-bucketed W=8 MoE.
 
-struct TfExl3GateUpRoutesArgs {
-  uint rows, picks, experts, reserved;
-};
-
-// Expands route picks [rows * picks] into fused gate+up routes [2 * rows * picks] and row source IDs.
-[[kernel, max_total_threads_per_threadgroup(32)]] void tf_exl3_fast_gateup_routes(
-    const device uint* picks [[buffer(0)]],
-    device uint* fused_ids [[buffer(1)]],
-    device uint* fused_sources [[buffer(2)]],
-    constant TfExl3GateUpRoutesArgs& a [[buffer(3)]],
-    uint tid [[thread_index_in_threadgroup]]) {
-  const uint slots = a.rows * a.picks;
-  for (uint i = tid; i < slots; i += 32u) {
-    const uint ex = picks[i];
-    const uint row = i / a.picks;
-    fused_ids[i] = ex;
-    fused_ids[slots + i] = (ex < a.experts) ? (ex + a.experts) : ex;
-    fused_sources[i] = row;
-    fused_sources[slots + i] = row;
-  }
-}
-
-template <uint H, uint W, bool Mul1, bool Aligned4>
+template <uint H, uint W, uint Book, bool Aligned4>
 inline void tf_exl3_fast_routed_loop(const device half* x, const device uchar* base_n,
                                      ulong ks, uint k_dim, uint row, uint b0, uint b1,
                                      TfFastWalk walk, const device half* tab,
                                      uint lane, uint sg, threadgroup float* red_buf) {
-  constexpr uint S = H >> 1u;
   constexpr bool Two = (H <= 8u);
   const uint xoff = 2u * (lane & 3u);
+  const device uchar* ptr = base_n + ulong(b0) * ks;
+  const device half* xptr = x + ulong(row) * k_dim + (b0 << 4u) + xoff;
   uint p0 = 0u, p1 = 0u, p2 = 0u;
-  if (b0 < b1) tf_fast_load_words<Two, Aligned4>(base_n + ulong(b0) * ks, walk, p0, p1, p2);
-  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-  for (uint bb = b0; bb < b1; ++bb) {
-    const uint w0 = p0, w1 = p1, w2 = p2;
-    if (bb + 1u < b1) tf_fast_load_words<Two, Aligned4>(base_n + ulong(bb + 1u) * ks, walk, p0, p1, p2);
-    uint c0, c1; tf_fast_funnel<H>(w0, w1, w2, walk, c0, c1);
-    const device half* xr = x + ulong(row) * k_dim + (bb << 4u) + xoff;
-    const half2 xa = *(const device half2*)xr;
-    const half2 xb = *(const device half2*)(xr + 8u);
-    a0 = tf_fast_fma_step(float(xa.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 0>(c0, c1), tab)), a0);
-    a1 = tf_fast_fma_step(float(xa.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 1>(c0, c1), tab)), a1);
-    a2 = tf_fast_fma_step(float(xb.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 2>(c0, c1), tab)), a2);
-    a3 = tf_fast_fma_step(float(xb.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 3>(c0, c1), tab)), a3);
-    a4 = tf_fast_fma_step(float(xa.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 4>(c0, c1), tab)), a4);
-    a5 = tf_fast_fma_step(float(xa.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 5>(c0, c1), tab)), a5);
-    a6 = tf_fast_fma_step(float(xb.x), float(tf_fast_decode<Mul1>(tf_fast_state<S, 6>(c0, c1), tab)), a6);
-    a7 = tf_fast_fma_step(float(xb.y), float(tf_fast_decode<Mul1>(tf_fast_state<S, 7>(c0, c1), tab)), a7);
-  }
-  float s0 = (a0 + a1) + (a2 + a3);
-  float s1 = (a4 + a5) + (a6 + a7);
+  float a[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#define TF_R16_BLOCK { \
+  tf_fast_load_words<Two, Aligned4>(ptr, walk, p0, p1, p2); \
+  const half2 xa = *(const device half2*)xptr; \
+  const half2 xb = *(const device half2*)(xptr + 8u); \
+  ptr += ks; xptr += 16u; \
+  uint c0, c1; tf_fast_funnel<H>(p0, p1, p2, walk, c0, c1); \
+  tf_fast_accum_scalar8<H, Book>(c0, c1, xa, xb, tab, a); }
+  uint bb = b0;
+  for (; bb + 1u < b1; bb += 2u) { TF_R16_BLOCK TF_R16_BLOCK }
+  if (bb < b1) { TF_R16_BLOCK }
+#undef TF_R16_BLOCK
+  float s0 = (a[0] + a[1]) + (a[2] + a[3]);
+  float s1 = (a[4] + a[5]) + (a[6] + a[7]);
   s0 += simd_shuffle_xor(s0, ushort(1)); s0 += simd_shuffle_xor(s0, ushort(2));
   s1 += simd_shuffle_xor(s1, ushort(1)); s1 += simd_shuffle_xor(s1, ushort(2));
   if ((lane & 3u) == 0u) {
@@ -71,11 +44,14 @@ inline void tf_exl3_fast_routed_step(const device half* x, const device uchar* t
   const TfFastWalk walk = tf_fast_walk_init<H>(lane);
   const device uchar* base_n = trellis + ulong(nb >> 4u) * ns;
   if (codebook == 2u) {
-    if (aligned4) tf_exl3_fast_routed_loop<H, W, true, true>(x, base_n, ks, a.k, row, b0, b1, walk, tab, lane, sg, red_buf);
-    else tf_exl3_fast_routed_loop<H, W, true, false>(x, base_n, ks, a.k, row, b0, b1, walk, tab, lane, sg, red_buf);
+    if (aligned4) tf_exl3_fast_routed_loop<H, W, 2u, true>(x, base_n, ks, a.k, row, b0, b1, walk, tab, lane, sg, red_buf);
+    else tf_exl3_fast_routed_loop<H, W, 2u, false>(x, base_n, ks, a.k, row, b0, b1, walk, tab, lane, sg, red_buf);
+  } else if (codebook == 1u) {
+    if (aligned4) tf_exl3_fast_routed_loop<H, W, 1u, true>(x, base_n, ks, a.k, row, b0, b1, walk, tab, lane, sg, red_buf);
+    else tf_exl3_fast_routed_loop<H, W, 1u, false>(x, base_n, ks, a.k, row, b0, b1, walk, tab, lane, sg, red_buf);
   } else {
-    if (aligned4) tf_exl3_fast_routed_loop<H, W, false, true>(x, base_n, ks, a.k, row, b0, b1, walk, tab, lane, sg, red_buf);
-    else tf_exl3_fast_routed_loop<H, W, false, false>(x, base_n, ks, a.k, row, b0, b1, walk, tab, lane, sg, red_buf);
+    if (aligned4) tf_exl3_fast_routed_loop<H, W, 0u, true>(x, base_n, ks, a.k, row, b0, b1, walk, tab, lane, sg, red_buf);
+    else tf_exl3_fast_routed_loop<H, W, 0u, false>(x, base_n, ks, a.k, row, b0, b1, walk, tab, lane, sg, red_buf);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg == 0 && lane < 16u) {
@@ -83,6 +59,44 @@ inline void tf_exl3_fast_routed_step(const device half* x, const device uchar* t
     const uint wlim = TF_FAST_CTL == 2 ? (W - 1u) : W;
     for (uint w = 0; w < wlim; ++w) s += red_buf[w * 16u + lane];
     sums[ulong(row) * a.n + nb + lane] = s;
+  }
+}
+
+template <uint H, uint Book, bool Aligned4>
+inline void tf_exl3_fast_routed_loop32(const device half* x, const device uchar* base_n,
+                                       ulong ks, ulong ns, uint k_dim, uint row, uint b0, uint b1,
+                                       TfFastWalk walk, const device half* tab,
+                                       uint lane, uint sg, threadgroup float* red_buf) {
+  constexpr bool Two = (H <= 8u);
+  const uint xoff = 2u * (lane & 3u);
+  const device uchar* ptr0 = base_n + ulong(b0) * ks;
+  const device uchar* ptr1 = ptr0 + ns;
+  const device half* xptr = x + ulong(row) * k_dim + (b0 << 4u) + xoff;
+  uint p0[2], p1[2], p2[2];
+  float a[2][8];
+  TF_FAST_UNROLL for (uint t = 0u; t < 2u; ++t) TF_FAST_UNROLL for (uint j = 0u; j < 8u; ++j) a[t][j] = 0.0f;
+#define TF_R32_BLOCK { \
+  tf_fast_load_words<Two, Aligned4>(ptr0, walk, p0[0], p1[0], p2[0]); \
+  tf_fast_load_words<Two, Aligned4>(ptr1, walk, p0[1], p1[1], p2[1]); \
+  const half2 xa = *(const device half2*)xptr; \
+  const half2 xb = *(const device half2*)(xptr + 8u); \
+  ptr0 += ks; ptr1 += ks; xptr += 16u; \
+  TF_FAST_UNROLL for (uint t = 0u; t < 2u; ++t) { uint c0, c1; tf_fast_funnel<H>(p0[t], p1[t], p2[t], walk, c0, c1); tf_fast_accum_scalar8<H, Book>(c0, c1, xa, xb, tab, a[t]); } }
+  uint bb = b0;
+  for (; bb + 1u < b1; bb += 2u) { TF_R32_BLOCK TF_R32_BLOCK }
+  if (bb < b1) { TF_R32_BLOCK }
+#undef TF_R32_BLOCK
+  float s0[2], s1[2];
+  TF_FAST_UNROLL for (uint t = 0u; t < 2u; ++t) {
+    s0[t] = (a[t][0] + a[t][1]) + (a[t][2] + a[t][3]);
+    s1[t] = (a[t][4] + a[t][5]) + (a[t][6] + a[t][7]);
+    s0[t] += simd_shuffle_xor(s0[t], ushort(1)); s0[t] += simd_shuffle_xor(s0[t], ushort(2));
+    s1[t] += simd_shuffle_xor(s1[t], ushort(1)); s1[t] += simd_shuffle_xor(s1[t], ushort(2));
+  }
+  if ((lane & 3u) == 0u) {
+    const uint c = lane >> 2u;
+    red_buf[sg * 32u + c] = s0[0]; red_buf[sg * 32u + c + 8u] = s1[0];
+    red_buf[sg * 32u + 16u + c] = s0[1]; red_buf[sg * 32u + 16u + c + 8u] = s1[1];
   }
 }
 
@@ -110,6 +124,15 @@ inline void tf_exl3_fast_routed_general(const device half* x, const device uchar
       a5 = tf_fast_fma_step(float(xa.y), float(tf_fast_mul1(tf_fast_general_state(tile, halves, p0 + 5u))), a5);
       a6 = tf_fast_fma_step(float(xb.x), float(tf_fast_mul1(tf_fast_general_state(tile, halves, p0 + 6u))), a6);
       a7 = tf_fast_fma_step(float(xb.y), float(tf_fast_mul1(tf_fast_general_state(tile, halves, p0 + 7u))), a7);
+    } else if (codebook == 1u) {
+      a0 = tf_fast_fma_step(float(xa.x), float(tf_fast_mcg(tf_fast_general_state(tile, halves, p0 + 0u))), a0);
+      a1 = tf_fast_fma_step(float(xa.y), float(tf_fast_mcg(tf_fast_general_state(tile, halves, p0 + 1u))), a1);
+      a2 = tf_fast_fma_step(float(xb.x), float(tf_fast_mcg(tf_fast_general_state(tile, halves, p0 + 2u))), a2);
+      a3 = tf_fast_fma_step(float(xb.y), float(tf_fast_mcg(tf_fast_general_state(tile, halves, p0 + 3u))), a3);
+      a4 = tf_fast_fma_step(float(xa.x), float(tf_fast_mcg(tf_fast_general_state(tile, halves, p0 + 4u))), a4);
+      a5 = tf_fast_fma_step(float(xa.y), float(tf_fast_mcg(tf_fast_general_state(tile, halves, p0 + 5u))), a5);
+      a6 = tf_fast_fma_step(float(xb.x), float(tf_fast_mcg(tf_fast_general_state(tile, halves, p0 + 6u))), a6);
+      a7 = tf_fast_fma_step(float(xb.y), float(tf_fast_mcg(tf_fast_general_state(tile, halves, p0 + 7u))), a7);
     } else {
       a0 = tf_fast_fma_step(float(xa.x), float(tab[tf_fast_general_state(tile, halves, p0 + 0u)]), a0);
       a1 = tf_fast_fma_step(float(xa.y), float(tab[tf_fast_general_state(tile, halves, p0 + 1u)]), a1);
@@ -205,8 +228,62 @@ TF_FAST_BATCHED_KERNEL(tf_exl3_fast_batched_r6, 6)
   if (desc.halves == 10u) { tf_exl3_fast_routed_step<10, W>(x, desc.trellis, desc.tile_k_stride, desc.tile_n_stride, desc.codebook, tab, sums, a, row, nb, lane, sg, red_buf); return; }
   if (desc.halves == 12u) { tf_exl3_fast_routed_step<12, W>(x, desc.trellis, desc.tile_k_stride, desc.tile_n_stride, desc.codebook, tab, sums, a, row, nb, lane, sg, red_buf); return; }
   if (desc.halves == 4u)  { tf_exl3_fast_routed_step<4, W>(x, desc.trellis, desc.tile_k_stride, desc.tile_n_stride, desc.codebook, tab, sums, a, row, nb, lane, sg, red_buf); return; }
+  if (desc.halves == 5u)  { tf_exl3_fast_routed_step<5, W>(x, desc.trellis, desc.tile_k_stride, desc.tile_n_stride, desc.codebook, tab, sums, a, row, nb, lane, sg, red_buf); return; }
   tf_exl3_fast_routed_general<W>(x, desc.trellis, desc.tile_k_stride, desc.tile_n_stride, desc.halves, desc.codebook, tab, sums, a, row, nb, lane, sg, red_buf);
 }
+
+#define TF_R32_STEP(H) { \
+  const uint blocks = a.k >> 4u; const uint b0 = (blocks * sg) / 8u, b1 = (blocks * (sg + 1u)) / 8u; \
+  const bool aligned4 = ((ulong(desc.trellis) & 3u) == 0u) && ((desc.tile_k_stride & 3u) == 0u) && ((desc.tile_n_stride & 3u) == 0u); \
+  const TfFastWalk walk = tf_fast_walk_init<H>(lane); \
+  const device uchar* base_n = desc.trellis + ulong(nb >> 4u) * desc.tile_n_stride; \
+  if (desc.codebook == 2u) { \
+    if (aligned4) tf_exl3_fast_routed_loop32<H, 2u, true>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, row, b0, b1, walk, tab, lane, sg, red_buf); \
+    else tf_exl3_fast_routed_loop32<H, 2u, false>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, row, b0, b1, walk, tab, lane, sg, red_buf); \
+  } else if (desc.codebook == 1u) { \
+    if (aligned4) tf_exl3_fast_routed_loop32<H, 1u, true>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, row, b0, b1, walk, tab, lane, sg, red_buf); \
+    else tf_exl3_fast_routed_loop32<H, 1u, false>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, row, b0, b1, walk, tab, lane, sg, red_buf); \
+  } else { \
+    if (aligned4) tf_exl3_fast_routed_loop32<H, 0u, true>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, row, b0, b1, walk, tab, lane, sg, red_buf); \
+    else tf_exl3_fast_routed_loop32<H, 0u, false>(x, base_n, desc.tile_k_stride, desc.tile_n_stride, a.k, row, b0, b1, walk, tab, lane, sg, red_buf); \
+  } \
+  threadgroup_barrier(mem_flags::mem_threadgroup); \
+  if (sg == 0u && lane < 32u) { float s = 0.0f; const uint wlim = TF_FAST_CTL == 2 ? 7u : 8u; for (uint w = 0u; w < wlim; ++w) s += red_buf[w * 32u + lane]; sums[ulong(row) * a.n + nb + lane] = s; } }
+
+[[kernel, max_total_threads_per_threadgroup(256)]] void tf_exl3_fast_routed_narrow32(
+    const device half* x [[buffer(0)]],
+    const device TfExl3FastExpert* descriptors [[buffer(1)]],
+    const device uint* routes [[buffer(2)]],
+    device float* sums [[buffer(3)]],
+    constant TfExl3FastArgs& a [[buffer(4)]],
+    const device half* table [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]]) {
+  threadgroup float red_buf[8u * 32u];
+  const uint row = tg.y, nb = tg.x * 32u;
+  if (row >= a.rows) return;
+  const uint expert = routes[row];
+  if (expert >= a.experts) return;
+  const TfExl3FastExpert desc = descriptors[expert];
+  const uint width = desc.reserved != 0u ? desc.reserved : a.n;
+  if (nb >= width) return;
+  const device half* tab = table + ulong(desc.codebook) * 65536u;
+  if (nb + 16u >= width) {
+    tf_exl3_fast_routed_general<8>(x, desc.trellis, desc.tile_k_stride, desc.tile_n_stride, desc.halves, desc.codebook, tab, sums, a, row, nb, lane, sg, red_buf);
+    return;
+  }
+  if (desc.halves == 6u)  { TF_R32_STEP(6) return; }
+  if (desc.halves == 8u)  { TF_R32_STEP(8) return; }
+  if (desc.halves == 10u) { TF_R32_STEP(10) return; }
+  if (desc.halves == 12u) { TF_R32_STEP(12) return; }
+  if (desc.halves == 4u)  { TF_R32_STEP(4) return; }
+  if (desc.halves == 5u)  { TF_R32_STEP(5) return; }
+  tf_exl3_fast_routed_general<8>(x, desc.trellis, desc.tile_k_stride, desc.tile_n_stride, desc.halves, desc.codebook, tab, sums, a, row, nb, lane, sg, red_buf);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  tf_exl3_fast_routed_general<8>(x, desc.trellis, desc.tile_k_stride, desc.tile_n_stride, desc.halves, desc.codebook, tab, sums, a, row, nb + 16u, lane, sg, red_buf);
+}
+#undef TF_R32_STEP
 
 // V4 INDIRECT-BUCKETED 16-COL W=8 ROUTED MoE (256 thr, H=6 R1/R2..4 + H=5 + H=8 + H=4 + other).
 struct TfMoeJob {
@@ -360,9 +437,9 @@ inline void tf_exl3_fast_moe16_multi(const device half* x, const device uchar* b
   const uint xoff = 2u * (lane & 3u);
   uint p0 = 0u, p1 = 0u, p2 = 0u;
   if (b0 < b1) tf_fast_load_words<Two, true>(base_n + ulong(b0) * ks, walk, p0, p1, p2);
-  float acc0[R], acc1[R];
-  TF_FAST_UNROLL
-  for (uint r = 0u; r < R; ++r) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
+  // The one-row chains and fold for each row, so a row's bits never depend on its job's other rows.
+  float acc[R][8];
+  TF_FAST_UNROLL for (uint r = 0u; r < R; ++r) TF_FAST_UNROLL for (uint j = 0u; j < 8u; ++j) acc[r][j] = 0.0f;
   for (uint bb = b0; bb < b1; ++bb) {
     const uint w0 = p0, w1 = p1, w2 = p2;
     if (bb + 1u < b1) tf_fast_load_words<Two, true>(base_n + ulong(bb + 1u) * ks, walk, p0, p1, p2);
@@ -380,13 +457,15 @@ inline void tf_exl3_fast_moe16_multi(const device half* x, const device uchar* b
         xb[r] = half2(0.0h);
       }
     }
-    tf_fast_accum_multi_h_mul1<H, R>(c0, c1, xa, xb, acc0, acc1);
+    tf_fast_accum_scalar8_multi<H, R>(c0, c1, xa, xb, acc);
   }
   TF_FAST_UNROLL
   for (uint r = 0u; r < R; ++r) {
     if (r >= rc) break;
-    float s0 = acc0[r]; s0 += simd_shuffle_xor(s0, ushort(1)); s0 += simd_shuffle_xor(s0, ushort(2));
-    float s1 = acc1[r]; s1 += simd_shuffle_xor(s1, ushort(1)); s1 += simd_shuffle_xor(s1, ushort(2));
+    float s0 = (acc[r][0] + acc[r][1]) + (acc[r][2] + acc[r][3]);
+    float s1 = (acc[r][4] + acc[r][5]) + (acc[r][6] + acc[r][7]);
+    s0 += simd_shuffle_xor(s0, ushort(1)); s0 += simd_shuffle_xor(s0, ushort(2));
+    s1 += simd_shuffle_xor(s1, ushort(1)); s1 += simd_shuffle_xor(s1, ushort(2));
     if ((lane & 3u) == 0u) {
       const uint c = lane >> 2u;
       red_buf[(r * W + sg) * 16u + c] = s0;

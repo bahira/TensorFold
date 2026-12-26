@@ -62,6 +62,13 @@ const request = "{\"model\":\"m\",\"stream\":true,\"max_tokens\":1500000,\"messa
 const messages_request = "{\"model\":\"m\",\"stream\":true,\"max_tokens\":1500000,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[{\"name\":\"lookup\",\"input_schema\":{\"type\":\"object\"}}]}";
 
 fn run(a: A, messages: bool, raw: []const u8, stride: usize, fail_after: usize) !Capture {
+    const original = if (messages) messages_request else request;
+    const body = try std.mem.concat(a, u8, &.{ original[0 .. original.len - 1], if (messages) ",\"stop_sequences\":[\"END\"]}" else ",\"stop\":\"END\"}" });
+    return send(a, messages, body, raw, stride, fail_after);
+}
+
+/// POSTs `body` to Chat Completions or Messages while a scripted engine replies `raw`, one byte per token.
+pub fn send(a: A, messages: bool, body: []const u8, raw: []const u8, stride: usize, fail_after: usize) !Capture {
     const ids = try a.alloc(u32, raw.len);
     for (raw, ids) |b, *id| id.* = b;
     var script: Script = .{ .ids = ids, .stride = stride };
@@ -80,8 +87,6 @@ fn run(a: A, messages: bool, raw: []const u8, stride: usize, fail_after: usize) 
         .tool_id_key = &key,
     }, null);
     defer srv.deinit();
-    const original = if (messages) messages_request else request;
-    const body = try std.mem.concat(a, u8, &.{ original[0 .. original.len - 1], if (messages) ",\"stop_sequences\":[\"END\"]}" else ",\"stop\":\"END\"}" });
     var headers = [_]http.Header{.{ .name = "Content-Length", .value = try std.fmt.allocPrint(a, "{d}", .{body.len}) }};
     var capture: Capture = .{ .a = a, .fail_after = fail_after };
     var conn: http.Conn = .{
@@ -125,11 +130,21 @@ pub const Seen = struct {
     tokens: ?i64 = null,
     code: []const u8 = "",
     calls: usize = 0,
+    /// Non-empty argument deltas, and those of them that are not valid UTF-8.
+    deltas: usize = 0,
+    bad_utf8: usize = 0,
     starts: usize = 0,
     stops: usize = 0,
     done: bool = false,
     failed: bool = false,
     finish: []const u8 = "",
+
+    fn arg(seen: *Seen, a: A, s: []const u8) !void {
+        if (s.len == 0) return;
+        seen.deltas += 1;
+        if (!std.unicode.utf8ValidateSlice(s)) seen.bad_utf8 += 1;
+        try seen.args.appendSlice(a, s);
+    }
 };
 
 pub fn inspect(a: A, messages: bool, bytes: []const u8) !Seen {
@@ -171,7 +186,7 @@ pub fn inspect(a: A, messages: bool, bytes: []const u8) !Seen {
             } else if (std.mem.eql(u8, kind, "content_block_delta")) {
                 try std.testing.expectEqual(active.?, v.get("index").?.int64().?);
                 const d = v.get("delta").?;
-                if (d.strField("partial_json")) |s| try seen.args.appendSlice(a, s);
+                if (d.strField("partial_json")) |s| try seen.arg(a, s);
                 try seen.text.appendSlice(a, d.strField("text") orelse "");
             } else if (std.mem.eql(u8, kind, "message_delta")) {
                 seen.finish = v.get("delta").?.strField("stop_reason").?;
@@ -195,7 +210,7 @@ pub fn inspect(a: A, messages: bool, bytes: []const u8) !Seen {
                     try std.testing.expectEqualStrings("", call.get("function").?.strField("arguments").?);
                     seen.calls += 1;
                 } else try std.testing.expect(index >= 0 and index < seen.calls);
-                if (call.get("function").?.strField("arguments")) |s| try seen.args.appendSlice(a, s);
+                if (call.get("function").?.strField("arguments")) |s| try seen.arg(a, s);
             };
         };
         normalize(&v);
@@ -268,4 +283,85 @@ test "stream tool serving: stop sequences omit matched bytes and map termination
         try std.testing.expect(std.mem.indexOf(u8, wire.bytes.items, "ignored") == null);
         try std.testing.expect(seen.done and !seen.failed);
     }
+}
+
+test "stream tool serving: refused non-object arguments do not flush tool_call_start before failing" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bad = "<tool_call>{\"name\":\"lookup\",\"arguments\":123}</tool_call>";
+    for ([_]bool{ false, true }) |messages| {
+        for ([_]usize{ 1, bad.len }) |stride| {
+            const seen = try inspect(a, messages, (try run(a, messages, bad, stride, std.math.maxInt(usize))).bytes.items);
+            try std.testing.expect(seen.failed);
+            try std.testing.expectEqualStrings("", seen.finish);
+            try std.testing.expectEqual(@as(usize, 0), seen.calls);
+            if (messages) try std.testing.expectEqual(@as(usize, 0), seen.starts);
+        }
+    }
+}
+
+test "stream tool serving: incremental tool writes update wrote_ns" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw = "Hi";
+    const ids = try a.alloc(u32, raw.len);
+    for (raw, ids) |b, *id| id.* = b;
+    var script: Script = .{ .ids = ids, .stride = raw.len };
+    var text: scan.Text = .{};
+    var model = text.text();
+    model.exact_token_bytes = true;
+    var vt = model.vtable.*;
+    vt.template_source = source;
+    model.vtable = &vt;
+    const srv = try Server.init(std.testing.allocator, std.testing.io, script.engine(), model, .{
+        .served_name = "m",
+        .model_ids = &.{"m"},
+        .enable_thinking = false,
+        .use_drafts = false,
+    }, null);
+    defer srv.deinit();
+    var m: @import("mailbox.zig").Mailbox = .{ .io = std.testing.io, .gpa = std.testing.allocator };
+    defer m.deinit();
+    try m.tokens.appendSlice(std.testing.allocator, ids);
+    try m.chunks.append(std.testing.allocator, ids.len);
+    m.unread.store(@intCast(ids.len), .monotonic);
+    m.finished = true;
+    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"lookup\"}}]")).ok.array;
+    const SinkCtx = struct {
+        events: usize = 0,
+        fn call(_: *anyopaque, _: V) error{Closed}!void {}
+        fn onEvent(ctx: *anyopaque, _: @import("core").stream_tool.StreamEvent) error{Closed}!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.events += 1;
+        }
+    };
+    var sctx: SinkCtx = .{};
+    var g: @import("chat_generation.zig").Generation = .{
+        .srv = srv,
+        .a = a,
+        .box = &m,
+        .id = 1,
+        .reply_id = "r1",
+        .sink = .{ .ctx = &sctx, .call = SinkCtx.call, .stream_event = SinkCtx.onEvent },
+        .thinking = false,
+        .stops = .{ .strings = &.{} },
+        .ignore_eos = true,
+        .ends = &.{},
+        .max_tokens = 16,
+        .single = false,
+        .token_ids = false,
+        .tools = tools,
+    };
+    g.incremental = try @import("stream_tool_bridge.zig").Stream.init(&g);
+    defer if (g.incremental) |*s| s.deinit();
+    const Gone = struct {
+        pub fn check(_: @This()) bool {
+            return false;
+        }
+    };
+    try g.loop(Gone{});
+    try std.testing.expect(sctx.events > 0);
+    try std.testing.expect(g.wrote_ns != null);
 }

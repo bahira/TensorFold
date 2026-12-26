@@ -75,6 +75,11 @@ equal the default path's, so replies and tokens can change. [Environment validat
 - `TF_QWEN4_EXPERT_BLOCKS` (`1`): Qwen4 TFP6 packs on Metal before M5 run the routed and shared experts by column
   block, with each 128-column block of activations quantized to int8 first; the default kernels there keep fp32
   activations. `TF_QWEN4_EXPERT_BLOCKS_CHECK=1` logs how many 16-bit words differ and refuses nothing.
+- `TF_FLASHNEXT_PLE_NF4` (`1`): Flash Next on CUDA caches the FP8 n-gram table shards as packed NF4 rows beside
+  the model and serves gathers from them; the NF4 rows are lossy against the FP8 table, so tokens can change.
+
+- `TF_NEMOCHONK_MOE_COMPACT` (`1`): experimental Metal expert compaction changes W2 reductions and may change tokens.
+  Unset is off. See [the compaction scope and pending device checks](recipes/nemochonk-compaction.md).
 
 ## Variables
 
@@ -219,6 +224,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `STEP5_LOAD_LIMIT_GB` | release, tool, test | other |
 | `TEMP` | release, tool, test | writes |
 | `TENSORFOLD_AOTRITON` | release, tool, test | loads |
+| `TENSORFOLD_ADMISSION_SPF` | release, tool, test | other |
 | `TENSORFOLD_API_KEY` | release, tool, test | other |
 | `TENSORFOLD_BENCHMARK_TOKEN` | release, tool, test | other |
 | `TENSORFOLD_CHECKPOINT_SHA256` | release, tool, test | other |
@@ -284,10 +290,10 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TENSORFOLD_TOOL_GRAMMAR` | release, tool, test | other |
 | `TENSORFOLD_TOOL_ID_KEY_FILE` | release, tool, test | loads |
 | `TENSORFOLD_UNIFIED_HOST_COUNTS` | release, tool, test | other |
-| `TENSORFOLD_VIDEO_TOKENS` | test | other |
 | `TENSORFOLD_WEB_NO_PROMPT` | release, tool, test | other |
 | `TENSORFOLD_WIRE` | release, tool, test | other |
 | `TENSORFOLD_XPU_MTP` | tool, test | other |
+| `TF_ACTIVE_KV_SSD_SPILL` | release, tool, test | other |
 | `TF_ADAPTIVE_DEPTH` | release, tool, test | other |
 | `TF_ANE_COLUMNS` | release, tool, test | other |
 | `TF_ATTENTION_PV_FP32` | release, tool, test | other |
@@ -406,7 +412,9 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_DRAFT_TEMP_SCALE` | tool, test | other |
 | `TF_DSV41_DRAFT_TIMED` | tool, test | other |
 | `TF_DSV41_DSPARK_BLOCK` | tool, test | other |
+| `TF_DSV41_EMBED_MMAP` | tool, test | other |
 | `TF_DSV41_ENGRAM_AIO` | tool, test | other |
+| `TF_DSV41_CHUNK_SOLO` | tool, test | other |
 | `TF_DSV41_ENGRAM_CACHE` | tool, test | other |
 | `TF_DSV41_ENGRAM_DIR` | tool, test | loads |
 | `TF_DSV41_ENGRAM_GATE` | tool, test | other |
@@ -421,6 +429,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_ENGRAM_VERIFY` | tool, test | other |
 | `TF_DSV41_ENGRAM_WAIT_S` | tool, test | other |
 | `TF_DSV41_ENGRAM_WARM` | tool, test | other |
+| `TF_DSV41_EXL3_EXACT` | release, tool, test | other |
 | `TF_DSV41_EXL3_REGLEAN` | tool, test | other |
 | `TF_DSV41_EXPERT_TOPP` | tool, test | other |
 | `TF_DSV41_EX_STACKS` | tool, test | other |
@@ -451,6 +460,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_GRAPH_FLOOR` | tool, test | other |
 | `TF_DSV41_GRAPH_FLOOR_GIB` | tool, test | other |
 | `TF_DSV41_GRAPH_LOG` | tool, test | logs |
+| `TF_DSV41_GRAPH_MARKS` | tool, test | logs |
 | `TF_DSV41_GRAPH_ROWS_MAX` | tool, test | other |
 | `TF_DSV41_GREEDY_GPU` | tool, test | other |
 | `TF_DSV41_HEAD_FP8` | tool, test | other |
@@ -460,6 +470,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_IMAGES` | tool, test | other |
 | `TF_DSV41_INDEX_BOUND` | tool, test | other |
 | `TF_DSV41_INDEX_BUDGET_MIB` | tool, test | other |
+| `TF_DSV41_INDEX_TP_SHARD` | tool, test | other |
 | `TF_DSV41_JOIN_DRAFTS` | tool, test | other |
 | `TF_DSV41_KV_CHECK_PARK` | tool | other |
 | `TF_DSV41_KV_CHECK_POOL_TOKENS` | tool | other |
@@ -503,6 +514,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_MHC_SITE_ROWS` | tool, test | other |
 | `TF_DSV41_MHC_TAIL` | tool, test | other |
 | `TF_DSV41_MOE_BF16` | tool, test | other |
+| `TF_DSV41_NAX_TURBO` | release, tool, test | other |
 | `TF_DSV41_NEEDS_POOL` | tool, test | other |
 | `TF_DSV41_NUCLEUS` | tool, test | other |
 | `TF_DSV41_OWN_PREFILL` | tool, test | other |
@@ -552,6 +564,8 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_ROUND_GRAPH_HEAD` | tool, test | other |
 | `TF_DSV41_ROUND_PROF` | tool, test | logs |
 | `TF_DSV41_ROUTER_GROUP_ROT` | tool, test | other |
+| `TF_KV_COMPRESS_LOSSLESS` | release, tool, test | other |
+| `TF_NEMOCHONK_MOE_COMPACT` | release, tool | other |
 
 `TF_DSV41_PREPARED_ONLY=1` boots CUDA from verified prepared images and stored checkpoint metadata.
 It defaults to `0`. `TF_DSV41_PREPARED_KEY` selects one 64-digit hexadecimal folder key; without it exactly one

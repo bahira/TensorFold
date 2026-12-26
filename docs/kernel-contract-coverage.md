@@ -1,5 +1,10 @@
 # Kernel contract coverage
 
+Metal also checks NemoChonk's DSA decode path on every chip: `nc_dsa_mqa_direct` (the kernel every M1-M4 decode row
+runs), `nc_dsa_mqa_attend` and `nc_dsa_mqa_merge` (split-K long-context decode), each against a float64 online-softmax
+reference, dense and past topk through the key index, with planted controls for a dropped NaN or infinity, a dropped last
+key or split, an ignored key index, fp16 QK dots or merge sums, and a write past the output.
+
 Metal: softmax, RMS norm, bf16 top-k, the row projection (3, 4, 6 and 8 bits), affine_mm (4 and 8 bits), simd_qmm (4
 bits) and simd_qmm_bits (3, 6 and 8 bits), and the lane projection (6-bit groups of 32 on every chip; 4- and 8-bit
 formats on the M5's tensor units, where its reg kernel must equal the cooperative one bit for bit), and tile_qmm's
@@ -391,6 +396,13 @@ CUDA also checks Nemotron's pocket (`nemotron_ops.cu`, the learned neurons the l
 shared expert): relu^2 up into act rows and down added into the shared expert's slot, a block row a row and tiled, the
 down to fp32 and bf16, against float64, the neurons past the count NaN so a read of one shows (two controls: the up's
 relu by `fmaxf`, and the down launched one neuron short).
+
+Metal also registers row products on entropy-coded weights (`core/entropy_weight_decode.metal`,
+`metal_core_entropy.zig`; [the format](entropy-weight-decode.md)). `tf_ewd_mxfp4_rows` and `tf_ewd_fp8_rows` must equal
+the fp32 order of Kimi K3's and DeepSeek V4.1's rows on the plain weights bit for bit, and `tf_ewd_mxfp4_unpack` and
+`tf_ewd_fp8_unpack` must give back the checkpoint's bytes. Ten controls: lanes that all refill from one word, and signs
+or FP8 mantissas taken from other codes (`shapes`); sums rounded to fp16 (`sums`); a write past the output (`repeat`).
+No Mac has run them yet.
 
 Metal also checks DeepSeek V4.1's CSA2 attention (`csa2_attn.metal`): decode rows (ring or linear windows) and prompt rows
 (16-key tiles at absolute positions), fp32 and bf16 out, against float64's softmax over the window, the selected rows and

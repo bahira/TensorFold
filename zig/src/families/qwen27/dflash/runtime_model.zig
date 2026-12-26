@@ -41,10 +41,10 @@ pub const Model = struct {
     pub fn loadSpan(a: std.mem.Allocator, io: std.Io, target: *Target, dir: []const u8, mode: op.Mode, history: u32) !*Model {
         return optIn(try loadBoundSpan(a, io, backend_mod.Target.qwen(target), dir, mode, history));
     }
-    /// The 27B's own switch: a family that shares this drafter through a bound target keeps the per-stream absorb.
+    /// The 27B's own switch (default on; 0 disables): bound targets for other families keep per-stream absorb.
     fn optIn(m: *Model) !*Model {
         errdefer m.deinit();
-        m.absorb_batch = try @import("sys").environment.read(bool, "TF_Q27_DFLASH_ABSORB_BATCH", false);
+        m.absorb_batch = try @import("sys").environment.read(bool, "TF_Q27_DFLASH_ABSORB_BATCH", true);
         return m;
     }
     pub fn loadBound(a: std.mem.Allocator, io: std.Io, target: backend_mod.Target, dir: []const u8, mode: op.Mode) !*Model {
@@ -54,7 +54,7 @@ pub const Model = struct {
         if (mode == .python_q4g64) return error.DraftPreparationUnqualified;
         const path = try std.fs.path.join(a, &.{ dir, "config.json" });
         defer a.free(path);
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
         defer a.free(text);
         // the bound target's layer count stands for a num_target_layers the draft's config leaves out
         var c = try cfg.parseWith(a, text, .{ .layers = std.math.cast(u32, target.config.layers) orelse return error.DraftForAnotherTarget });

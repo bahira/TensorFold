@@ -35,7 +35,7 @@ pub fn graphState(f: *Forward) !?*Graphed {
     if (!f.graphs_read) {
         f.graphs_read = true;
         const s = try graphs.Settings.fromEnvOr(f.graphs_default);
-        if (s.on and f.planned_rows > 0) {
+        if (s.on and f.planned_rows > 0 and f.ssd_experts == null) {
             const g = try f.gpa.create(Graphed);
             errdefer f.gpa.destroy(g);
             try g.init(f, s);
@@ -50,7 +50,7 @@ pub fn graphState(f: *Forward) !?*Graphed {
 pub fn graphedWindow(f: *Forward, ids: []const u32) !bool {
     const g = (try f.graphState()) orelse return false;
     // a traced window is never graphed, and its program is not the key's: never emitted or cached here
-    if (f.opts.trace) return false;
+    if (f.opts.trace or f.opts.ssd_experts) return false;
     const n: u32 = @intCast(ids.len);
     const limit: u64 = @intCast(f.opts.limit);
     if (n > g.rows_max or f.slot.pos + n > limit) return false;
@@ -210,7 +210,7 @@ pub const Graphed = struct {
     }
     pub fn deinitAfterDrain(g: *Graphed) void {
         const cs = g.cache.stats;
-        std.log.scoped(.dsv41).info("graphs: {d} captured, {d} replayed, {d} eager, {d} keys held, {d} evicted, {d} dropped{s}", .{ cs.captured, cs.replayed, cs.eager, g.cache.count(), cs.evicted, cs.dropped, if (g.cache.failed) " (off after a failed capture)" else "" });
+        std.log.scoped(.dsv41).info("graphs: {d} captured, {d} replayed, {d} eager, {d} keys held, {d} evicted, {d} dropped{s}", .{ cs.captured, cs.replayed, cs.eager, g.cache.count(), cs.evicted, cs.dropped, if (g.cache.failed) " (off after repeated failed captures)" else "" });
         g.cache.deinit();
         for (g.stages.items) |*st| st.deinit();
         g.stages.deinit(g.gpa);

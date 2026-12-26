@@ -13,7 +13,16 @@ pub const Get = *const fn ([]const u8) ?[]const u8;
 
 /// TF_DSV41_PF_DENSE (off | fused; 0 / no / false = off): the fused path's settings, null when off.
 pub fn pfDense(a: std.mem.Allocator, io: std.Io, get: Get) !?*const PfDense {
-    if (!try @import("sys").environment.value(bool, "TF_DSV41_PF_DENSE", get("TF_DSV41_PF_DENSE"), false)) return null;
+    return pfDenseWithDefault(a, io, get, false);
+}
+
+/// Default-on fused dense prefill on EXL3 packs; release FP8 keeps it off unless explicitly set (then refused).
+pub fn pfDenseFor(a: std.mem.Allocator, io: std.Io, get: Get, format: @import("config.zig").Format) !?*const PfDense {
+    return pfDenseWithDefault(a, io, get, format != .release_fp8);
+}
+
+fn pfDenseWithDefault(a: std.mem.Allocator, io: std.Io, get: Get, default_on: bool) !?*const PfDense {
+    if (!try @import("sys").environment.value(bool, "TF_DSV41_PF_DENSE", get("TF_DSV41_PF_DENSE"), default_on)) return null;
     const p = try a.create(PfDense);
     errdefer a.destroy(p);
     p.* = .{ .override = if (get("TF_DSV41_PF_DENSE_CFG")) |raw| try PfDense.parseOverride(raw) else null };
@@ -30,8 +39,10 @@ pub fn pfDense(a: std.mem.Allocator, io: std.Io, get: Get) !?*const PfDense {
     return p;
 }
 
-/// pf4k.TARGET: the only prefill segment above 2,048 rows
+/// pf4k.TARGET: the only prefill segment above 3,840 rows (requires RING=8192 AOT cubins).
 pub const pf4k_rows: u32 = 4096;
+/// Largest 16-aligned wide encoder segment keeping RING=4096 (0 new Triton AOT cubins, exact 48-SM pfdense waves).
+pub const wide_rows: u32 = 3840;
 
 /// TF_DSV41_PF_4K ("0" or "1"): 4,096-row prefill segments, refused without TF_DSV41_PF_4K_MEMORY_OK=1.
 pub fn pf4k(get: Get) !bool {
@@ -69,9 +80,30 @@ pub fn mhcSiteRows(get: Get) !i64 {
     return @import("sys").environment.value(i64, "TF_DSV41_MHC_SITE_ROWS", get("TF_DSV41_MHC_SITE_ROWS"), 0);
 }
 
-/// TF_DSV41_GM_GU2 (0 / 1, with TF_DSV41_GM_V2=1): a 4,096-row segment's routed gate / up at x3gm's 128-member tile.
+/// TF_DSV41_GM_GU2 (0 / 1, with TF_DSV41_GM_V2=1): wide segment routed gate / up at x3gm's 128-member tile.
 pub fn gmGu2(get: Get) !bool {
     return @import("sys").environment.value(bool, "TF_DSV41_GM_GU2", get("TF_DSV41_GM_GU2"), false);
+}
+
+/// Served default: enable 128-member GU2 for wide segments when x3gm v2 (.one) is active; explicit env wins.
+pub fn gmGu2For(get: Get, gm_v2: knob_types.GmMode) !bool {
+    if (get("TF_DSV41_GM_GU2") != null) return gmGu2(get);
+    return gm_v2 == .one;
+}
+
+/// Wide transient encoder workspace rows: 4,096 under explicit PF_4K=1, 3,840 auto for cone/replay, 0 on opt-out.
+pub fn widePrefillRows(
+    get: Get,
+    format: @import("config.zig").Format,
+    gm_v2: knob_types.GmMode,
+    mode: PrefillMode,
+    pf4k_on: bool,
+    explicit_rows: ?u32,
+) u32 {
+    if (pf4k_on) return pf4k_rows;
+    if (get("TF_DSV41_PF_4K") != null or explicit_rows != null) return 0;
+    if ((mode == .cone or mode == .replay) and (format == .release_fp8 or gm_v2 != .off)) return wide_rows;
+    return 0;
 }
 
 /// TF_DSV41_PF_OVERLAP_SITE (0 / 1, with PF_OVERLAP >= 2): every exchange piece forked, the next site in pieces.
@@ -100,9 +132,20 @@ pub fn indexBound(get: Get) !bool {
     return @import("sys").environment.value(bool, "TF_DSV41_INDEX_BOUND", get("TF_DSV41_INDEX_BOUND"), false);
 }
 
-/// TF_DSV41_PREFETCH_AHEAD (0 by default): the next prompt segment's Engram reads before this one runs.
+/// TF_DSV41_INDEX_TP_SHARD (default 1 on TP > 1): shard streamed index top-k across TP ranks, then all-gather.
+pub fn indexTpShardFor(get: Get, world: u32) !bool {
+    const on = try @import("sys").environment.value(bool, "TF_DSV41_INDEX_TP_SHARD", get("TF_DSV41_INDEX_TP_SHARD"), true);
+    return world > 1 and on;
+}
+
+/// TF_DSV41_PREFETCH_AHEAD (raw parser; unset -> false).
 pub fn prefetchAhead(get: Get) !bool {
     return @import("sys").environment.value(bool, "TF_DSV41_PREFETCH_AHEAD", get("TF_DSV41_PREFETCH_AHEAD"), false);
+}
+
+/// Served prefill default: overlap next prompt segment's Engram reads unless TF_DSV41_PREFETCH_AHEAD=0.
+pub fn prefetchAheadDefault(get: Get) !bool {
+    return @import("sys").environment.value(bool, "TF_DSV41_PREFETCH_AHEAD", get("TF_DSV41_PREFETCH_AHEAD"), true);
 }
 
 /// TF_DSV41_KV_NORM_STORE=1: KV-only RMS + SWA RoPE/FP8 store, default off.
@@ -175,11 +218,27 @@ pub fn streamScratch(cfg: *const Config, limit: i64, rows: i64) u64 {
     return @intCast(most);
 }
 
-pub const PrefillMode = enum { full, replay };
+pub const PrefillMode = enum { full, replay, cone };
 
-/// TF_DSV41_PREFILL: the prompt's prefill mode (full | replay); unset is `full`.
+/// TF_DSV41_PREFILL=cone's refusals: the setting, by name, that cone mode leaves out; else null.
+pub fn coneRefusal(own_prefill: bool, tail: PromptTail, pf4k_on: bool, tbo_on: bool) ?[]const u8 {
+    _ = pf4k_on;
+    if (!own_prefill) return "TF_DSV41_OWN_PREFILL=0";
+    if (tail != .verify) return "TF_DSV41_PROMPT_TAIL=prefill";
+    if (tbo_on) return "TF_DSV41_PF_TBO=1";
+    return null;
+}
+
+/// TF_DSV41_PREFILL: the prompt's prefill mode (full | replay | cone, ced.zig); unset is `full`.
 pub fn prefillMode(get: Get) !PrefillMode {
     return @fromBackingInt(@intCast(try @import("sys").environment.value(u8, "TF_DSV41_PREFILL", get("TF_DSV41_PREFILL"), 0)));
+}
+
+/// Served default: exact CED suffix cone when compatible and unset; explicit TF_DSV41_PREFILL always wins.
+pub fn prefillModeFor(get: Get, own_prefill: bool, tail: PromptTail, pf4k_on: bool, tbo_on: bool, staged: bool) !PrefillMode {
+    if (get("TF_DSV41_PREFILL") != null) return prefillMode(get);
+    if (!staged and coneRefusal(own_prefill, tail, pf4k_on, tbo_on) == null) return .cone;
+    return .full;
 }
 
 /// Where a served prompt's last token runs (TF_DSV41_PROMPT_TAIL): `verify` as a decode row (default), or `prefill`.

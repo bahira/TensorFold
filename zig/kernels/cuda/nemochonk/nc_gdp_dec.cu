@@ -102,13 +102,14 @@ extern "C" __global__ void __launch_bounds__(512) nc_gdp_dec(
         *reinterpret_cast<float4*>(S_head + (sg * 4u + j) * DK + 4u * lane) = st[j];
       }
     }
+    // Replay reads log rows ri that the main loop rewrites from r = 0 (thread 0, warp 0, lane 0): order them.
+    __syncthreads();
   }
 
   const float neg_A = -expf(__bfloat162float(w.A_log[h]));
   const float dt_b = __bfloat162float(w.dt_bias[h]);
 
   for (uint32_t r = 0; r < seg.rows; ++r) {
-    if (r > 0u) __syncthreads();
     if (is_tree && r > 0u) {
       const uint32_t par = static_cast<uint32_t>((seg.parent_nibbles >> (r * 4u)) & 0xFu);
       if (par != r - 1u) {

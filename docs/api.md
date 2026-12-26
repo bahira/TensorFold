@@ -45,7 +45,7 @@ different scopes, or scopes a key the flags or environment already give, is refu
 
 | Scope | Routes |
 | --- | --- |
-| `inference` | POST `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/responses/input_tokens`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/tokenize`, `/v1/detokenize`, `/v1/apply-template`, `/v1/audio/speech`, `/v1/images/generations`, `/v1/images/jobs`, `/v1/images/jobs/{id}/cancel`, `/v1/embeddings`, `/v1/decisions`, `/v1/systemone`, `/score`, `/v1/score`, `/v2/rerank`, `/v1/rerank` (also by PUT), `/v1/ocr`, `/ocr`, and the same paths without `/v1` where the server has them; GET `/v1/models`, `/models`, `/v1/models/{id}`, `/models/{id}`, `/v1/voices`, `/v1/images/jobs/{id}`, `/v1/images/jobs/{id}/output`; a WebSocket upgrade on GET `/v1/responses` or `/responses` |
+| `inference` | POST `/v1/chat/completions`, `/v1/chat/completions/render`, `/v1/completions`, `/v1/responses`, `/v1/responses/input_tokens`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/tokenize`, `/v1/detokenize`, `/v1/apply-template`, `/v1/audio/speech`, `/v1/images/generations`, `/v1/images/jobs`, `/v1/images/jobs/{id}/cancel`, `/v1/embeddings`, `/v1/decisions`, `/v1/systemone`, `/score`, `/v1/score`, `/v2/rerank`, `/v1/rerank` (also by PUT), `/v1/ocr`, `/ocr`, and the same paths without `/v1` where the server has them; GET `/v1/models`, `/models`, `/v1/models/{id}`, `/models/{id}`, `/v1/voices`, `/v1/images/jobs/{id}`, `/v1/images/jobs/{id}/output`; a WebSocket upgrade on GET `/v1/responses` or `/responses` |
 | `read` | GET `/metrics`, `/v1/metrics`, `/v1/load`, `/memory`, `/v1/memory`, `/stats`, `/dashboard`, `/v1/benchmark/manifest`, `/v1/execution/witness`, `/v1/models`, `/models`, `/v1/models/{id}`, `/models/{id}`, `/v1/voices`, `/v1/images/jobs/{id}`, `/v1/images/jobs/{id}/output` |
 
 A scoped key reaches nothing else: not the stored Responses (GET or DELETE `/v1/responses/ID`), Recall, Sliding Weights,
@@ -127,6 +127,7 @@ routes still require when keys are on. Without the flag no reply carries a CORS 
 | `GET /dashboard` | Native live dashboard page when `--dashboard` is enabled |
 | `GET /stats` | Native JSON dashboard snapshot when `--dashboard` is enabled |
 | `POST /v1/chat/completions` | Text chat, optional image input, tools and reasoning; streamed or non-streamed |
+| `POST /v1/chat/completions/render` | The prompt text, token IDs and count the same `/v1/chat/completions` body would prefill; nothing is generated ([render](#chat-prompt-render)) |
 | `POST /v1/completions` | Raw text without a chat template, or token IDs |
 | `POST /v1/messages` | Anthropic Messages: text, supported images, function tools and thinking; JSON or SSE |
 | `POST /v1/messages/count_tokens` | Count the rendered text prompt; media placeholders are not expanded |
@@ -510,6 +511,13 @@ model card's reference `systemone` does. The native server serves it on one HIP 
 engine serves no chat, and `--tp` is refused. On every other engine the route keeps llama-server's System One request. `capabilities --json`
 lists such formats under `decisions` (`"qwen3_5": ["bf16"]`), apart from the `families` formats that serve chat.
 
+Cloudflare's Clef-2 BF16 uses the same endpoint on CUDA and Metal. Start with
+`--parallel 1 --context 8192 --no-drafts`. Add `--vision` to accept inline images and videos. The encoder places the images in order,
+then the videos in order, then the state. Only the state can be truncated to fit the 8,192-token record.
+See the setup and checks for [DGX Spark](https://github.com/ashhart/TensorFold/blob/7b0a0971abb87116ce26ee764c0b53e48f1358b5/docs/receipts/clef2-gb10/README.md#images-and-video-with-bf16-cuda)
+and [Apple Silicon](clef2/metal.md). Metal matched strict FP32 CUDA. Standard cuBLAS tensor-core rounding
+changed four of 281 top choices in the pinned comparison.
+
 ```json
 {"model": "clef-flash",
  "state": "Ticket #4521: refund of $129.99 requested.",
@@ -524,6 +532,8 @@ lists such formats under `decisions` (`"qwen3_5": ["bf16"]`), apart from the `fa
 | --- | --- |
 | `model` | A string, echoed in the reply |
 | `state` | Any JSON value: the record the questions are about; a string as given, other values as compact JSON with sorted keys |
+| `images` | Optional on Clef-2 with `--vision`. Array of inline image data URLs, up to four images by default. |
+| `videos` | Optional on Clef-2 with `--vision` and the video decoder. Array of inline video data URLs, up to two clips by default. |
 | `questions` | An object keyed by question id, answered in request order |
 | `type` | `noul` (a yes or no question), `choice` (one of the options) or `score` (an ordered level) |
 | `instructions` | Optional; any JSON value. Missing, null or `""` uses the question id |
@@ -542,14 +552,14 @@ The reply has `model`, `answers` keyed by question id, and `usage` with `input_t
 With `"raw": true` the reply also has `raw`: per question id, its `type`, `options` in encoding order and `probs`, the
 unrounded probabilities in the same order.
 
-A request holds at most 64 questions, 256 options in one question and 1,024 options in all. The record is at most
-16,384 tokens (or the engine's context, if smaller): a longer state keeps its first tokens, and a schema that needs
-more than that before the state returns 400. The route answers:
+A request holds at most 64 questions, 256 options in one question and 1,024 options in all. The route accepts up to
+16,384 tokens, subject to the engine's context and readout limits. Clef-2 BF16 accepts up to 8,192 tokens on CUDA
+and Metal. A longer state keeps its first tokens. If the schema and media alone exceed the limit, the route returns 400.
 
 | Status | When |
 | --- | --- |
 | 422 | A field is missing or has the wrong JSON type. The body is FastAPI's: `{"detail": [{"type": ..., "loc": ["body", "questions", id, "type"], "msg": ...}]}`, one entry per problem |
-| 400 | An unknown `type`, empty `criteria`, no questions, a bound passed, `images` or `videos`, or a record that cannot be encoded or does not fit the engine's readouts |
+| 400 | An unknown `type`, empty `criteria`, no questions, a limit exceeded, unsupported or invalid media, or a record that cannot be encoded or does not fit the engine's readouts |
 | 503 | The engine is closing, cannot take the request now, or is short of memory |
 | 500 | The head failed or gave a non-finite logit |
 
@@ -893,6 +903,15 @@ suppressed.
 `TENSORFOLD_PRIORITY_AGE_MS` above 0 lets a background request queued for at least that many milliseconds go before
 foreground work. Prefix, disk-read, lane and memory admission checks are unchanged.
 Session-title requests are also treated as background work.
+
+`--decode-gap MS` (0 to 60000; 0, the default, is off) paces a filling long prompt by time on the engines that take
+it, Qwen4 for now; the others refuse the flag at startup. While replies decode, the prompt's chunks run back to back,
+each at the engine's own cut, as long as one more chunk at this visit's mean chunk time still ends within the gap.
+Then the replies take their round. The first chunk always runs, so a prompt whose single chunk outlasts the gap still
+moves. A long prompt so finishes in fewer visits, and replies wait about the gap at most between rounds. Only where
+rounds fall between chunks changes: every chunk, token and logit is the one the engine computes without the flag.
+`TENSORFOLD_PREFILL_BETWEEN` and `TENSORFOLD_PREFILL_BUDGET`, when set, still end the visit first, and a
+`--decode-share` debt still ends it after the first chunk.
 
 The serve flags `--top-p`, `--top-k` and `--min-p` set the server's defaults for the request fields of the same
 names, as `--temperature` does. Under them sit two layers: a family's built-in sampling (DeepSeek-V4 and V4.1
@@ -1563,7 +1582,9 @@ When a reply keeps tool-call envelopes as text instead of returning them as call
 kept unoffered calls, in order, without duplicates, at most 8 names of 64 bytes each. The whole reply and the
 streamed finish event carry the same object; a reply that kept none has no `kept_tool_calls` field.
 When `max_tokens` ends a reply with tool calls, the block also carries `complete_tool_calls`: the zero-based indices
-of calls whose envelopes closed. Any other returned call was cut, even if its arguments already form complete JSON.
+of calls whose envelopes closed. Any other returned call was cut, even if its arguments already form complete JSON; a
+whole (non-streamed) chat/completions reply withholds a cut call whose arguments do not parse (a stream has already sent
+its deltas; Messages and Responses report it as far as written).
 The whole reply and streamed finish event carry the same array; a reply the token limit did not end omits the field.
 A request that sends `return_token_ids` adds `token_ids`, the reply's tokens, to the block — the tokens `token_sha` and
 `token_sha256` hash — on the whole reply and on the streamed finish event alike. A loop-guarded reply adds
@@ -1744,6 +1765,11 @@ spent rate; with more than 128 keys starting requests within one refill, a furth
 `admission_inflight`, `admission_inflight_peak`, `admission_principals`, `admission_rate_buckets`,
 `admission_accepted_total` and `admission_rejected_total` with a fixed `reason` label (`global_limit`, `key_limit`,
 `principal_capacity`, `rate_limit`). With none set, nothing is counted and the replies and metrics are as before.
+
+`--queue-depth N` (0 to 65536; unset by default) caps the requests that wait past the engine's lanes. When the engine
+has loaded and `--max-inflight` is not given, it sets that cap to the lanes plus N, with the same 429 refusals; a
+given `--max-inflight` wins in either order, `--max-inflight 0` (no cap) included. Unset, nothing is capped. The startup `capacity:` line and `/health` advise a depth of
+max(32, 2 x lanes) either way.
 
 ### Waits
 
@@ -2074,12 +2100,17 @@ configured the body is only `{"status": "ok"}`. An engine that reports unhealthy
 | `warming` | boolean | Always `false` on the native engines |
 | `memory` | object | `active`, `cache` and `peak` in bytes (`cache` is 0), plus `limit` when the engine reports one: CUDA's allocator counts; on Metal the process footprint, from Nemotron, Qwen3.5-2B, Qwen3.8-27B, Qwen3.5-MoE, Flash Next, GLM-5.3-Flash and GLM-5.3 (EXLR8); Flash Next and both GLMs add `limit`, their load limit. `{}` from the other Metal families |
 | `live` | object | `connections`, `waiting`, `decode_tokens_per_second`, `prefill_tokens_per_second` |
+| `capacity` | object | `lanes`; `estimated_streams`, keyed `"4096"`, `"16384"` and `"32768"`, when the engine estimates them; `queue_depth` (`null` unless `--queue-depth`), `queue_depth_advised` and `decode_gap_ms`. Absent unless the engine estimates streams (Qwen4) or `--queue-depth` or `--decode-gap` is set |
 | `version` | string | The release this server was built from |
 | `backend` | string | The backend built in: `metal`, `cuda`, `hip` or `xpu`; absent from a build without one |
 | `device` | string | The GPU the server opened, by the driver's name; absent when it cannot read one |
 | `switch` | object | With `--allow-switch` only: the switch object ([Model switch](#model-switch)); absent otherwise, and from the keyed `{"status": "ok"}` body |
 
 `live.connections` counts running and waiting requests, and `live.waiting` the waiting ones.
+`capacity.estimated_streams` is how many streams of that context each the loaded memory budget would hold beside the
+weights and scratch, at most the engine's lane limit, and 0 past the model's context. It is an estimate for choosing
+`--parallel` and `--context`, not the lanes this server opened. The startup log prints the same figures on its
+`capacity:` line.
 `decode_tokens_per_second` is the tokens decoded in the last 2 s, divided by 2. `prefill_tokens_per_second` is the
 last prompt pass's uncached tokens over its time, shown for 2 s after the pass ends and 0 otherwise. Both rates are
 rounded to one decimal. Public health never resets the peak, with or without keys. Reset queries on `/health` and `/`
@@ -2124,7 +2155,7 @@ A known snapshot is `{"schema": 1, "state": "known", "witness", "content", "inst
 | `components.engine` | The engine's own digest of what it binds for that path |
 | `components.binary` | The running executable's SHA-256, read from the file the server opened before loading the model (`/proc/self/exe` on Linux, the executable's path elsewhere) |
 | `components.text` | The checkpoint's tokenizer, template, special-token and EOS files (or their absence) and `--chat-template`'s file, whose stamps the server took before loading them |
-| `components.preparation` | The serve defaults a request starts from: sampling, `--instruct-sampling`, max tokens, thinking, loop guard, seed salt, drafts, and the loaded template and EOS ids |
+| `components.preparation` | The serve defaults a request starts from: sampling, `--instruct-sampling`, max tokens, thinking, loop guard, seed salt, drafts, the loaded template and EOS ids, and each of `--dsv41-assets`, `--dsv41-engram-dir` and `--experimental` given |
 | `components.environment` | Every `TF_*` and `TENSORFOLD_*` variable the process started with, except names ending in `_API_KEY`, `_SECRET`, `_PASSWORD`, `_TOKEN`, `_SIGNING_KEY`, `_SECRET_FILE` or `_KEY_FILE` (such as `TENSORFOLD_API_KEY`, `TENSORFOLD_TOOL_ID_KEY_FILE`, `TF_RUNTIME_SIGNING_KEY` and `TF_STAGE_SECRET_FILE`); other names, such as `TF_SLIDE_POCKET_KEY`, are hashed |
 
 Under `serve --confidential` a known or unknown snapshot also carries `"confidential": true` when the
@@ -2478,6 +2509,24 @@ and status, as a JSON reply even when the body asks for a stream, and API keys a
 they do there. A request whose prompt the run itself rewrites answers 400 naming the flag: one `--compact-at` would
 compact first, whose prompt holds a note the model has not written yet, and one [Cortheon](cortheon.md) would run as
 its turn under `--cortheon`, whose prompt adds Cortheon's program, tools and research.
+
+### Chat prompt render
+
+`POST /v1/chat/completions/render` (or `/chat/completions/render`) takes the body `POST /v1/chat/completions` takes
+(`messages`, `tools`, `tool_choice`, `chat_template_kwargs`, `enable_thinking`, `reasoning_effort` and the rest),
+checks and renders it through the same steps that route runs before its engine request, and generates nothing:
+
+```json
+{"object": "chat.completion.render", "model": "m", "prompt": "<rendered text>", "prompt_token_ids": [1, 2, 3], "prompt_tokens": 3}
+```
+
+`prompt_token_ids` are the exact IDs the chat request would submit, media expanded, and `prompt_tokens` is their count,
+which the chat reply's `usage.prompt_tokens` repeats. `prompt` is those IDs decoded with their special tokens, as
+`/v1/apply-template` prints them. `stream` changes nothing, and the body is not written to `TENSORFOLD_REQUEST_LOG`.
+The route reads its body under the chat route's size limit and passes the same key gate, [key scopes](#key-scopes)
+(`inference`) and admission; a body the chat route refuses gets that route's error and status. As with
+[input token counts](#input-token-counts), a request whose prompt the run itself rewrites answers 400 naming the flag:
+one `--compact-at` would compact first, and one `--cortheon` would run as a Cortheon turn.
 
 ### WebSocket mode
 

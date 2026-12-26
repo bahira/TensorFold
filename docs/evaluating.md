@@ -22,7 +22,7 @@ to get the native binary.
 
 On a Mac, `brew install ashhart/tensorfold/tensorfold` checks the archive against the checksum in the formula.
 
-On Linux, the [Quick start](../README.md#linux-with-an-nvidia-gpu) downloads the archive and checks its `.sha256`.
+On Linux, the [Quick start](quickstart.md#linux-with-an-nvidia-gpu) downloads the archive and checks its `.sha256`.
 The `.sha256` file is itself signed with the release key. To check that signature too (OpenSSL 3.0 or later):
 
 ```sh
@@ -63,7 +63,7 @@ docker run --rm tensorfold
 docker run --rm tensorfold capabilities --json
 ```
 
-`--build-arg TENSORFOLD_VERSION=1.3.5` picks the release; Docker picks the `linux-x86_64` or `linux-aarch64`
+`--build-arg TENSORFOLD_VERSION=1.4.7` picks the release; Docker picks the `linux-x86_64` or `linux-aarch64`
 archive from the build platform. Both the fetch and final CUDA/Ubuntu 24.04 stages are pinned by the same multi-platform
 digest; cuBLAS and NCCL are pinned by package version for both architectures. NCCL is 2.30.7, the tested minimum for
 tensor-parallel ranks; NVIDIA ships it for CUDA 13 only as a CUDA 13.3 build, which the R580 driver runs under CUDA
@@ -96,8 +96,8 @@ It packages that release's signed archives; it does not rebuild the inference en
 There is no rolling `latest` tag, and a backfill refuses to replace an existing version tag.
 
 ```sh
-docker pull ghcr.io/ashhart/tensorfold:v1.3.5
-docker run --rm ghcr.io/ashhart/tensorfold:v1.3.5 --version
+docker pull ghcr.io/ashhart/tensorfold:v1.4.7
+docker run --rm ghcr.io/ashhart/tensorfold:v1.4.7 --version
 ```
 
 The version tag names one manifest for Linux amd64 and arm64. Each architecture is built once, on its native

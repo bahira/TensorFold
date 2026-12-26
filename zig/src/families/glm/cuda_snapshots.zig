@@ -6,6 +6,7 @@ pub const pages = @import("cuda_snapshot_pages.zig");
 pub const layout = @import("cuda_snapshot_layout.zig");
 pub const refs = @import("cuda_snapshot_refs.zig");
 const drafter_snap = @import("cuda_drafter_snap.zig");
+const prompt_cuts = @import("cuda_prompt_cuts.zig");
 
 pub const Setup = struct { ptr: *anyopaque, run: *const fn (*anyopaque, u64) anyerror!void };
 
@@ -32,8 +33,12 @@ pub fn agree(e: anytype, budget: u64) !void {
     if (try e.shared(if (failed != null) 1 else 0) > 0) return failed orelse error.PeerSnapshotCache;
 }
 
+fn hasHead(e: anytype) bool {
+    return if (@hasField(@TypeOf(e.*), "has_drafter")) (e.mtp and !e.has_drafter) else e.mtp;
+}
+
 pub fn bytes(e: anytype, at: usize) u64 {
-    const head: ?usize = if (e.mtp) @min(e.capacity, std.math.add(usize, at, @import("cuda_state.zig").window_rows) catch return std.math.maxInt(u64)) else null;
+    const head: ?usize = if (hasHead(e)) @min(e.capacity, std.math.add(usize, at, @import("cuda_state.zig").window_rows) catch return std.math.maxInt(u64)) else null;
     // a paged sequence holds its request's rows: its prefix is counted to the capacity, in a window's bytes
     const n = layout.Plan.size(&e.cur.st, &e.c, e.capacity, at, head, heldPages(e, at)) catch return std.math.maxInt(u64);
     return pages.rounded(std.math.add(usize, n, drafter_snap.bytes(e)) catch return std.math.maxInt(u64)) catch std.math.maxInt(u64);
@@ -61,11 +66,11 @@ pub fn keepAs(e: anytype, id: u64) !void {
     var plan: layout.Plan = undefined;
     var full_len: usize = undefined;
     if (home != null) {
-        const split = try layout.Plan.resident(&e.cur.st, &e.c, at, if (e.mtp) e.cur.st.mtp_len else null, shared);
+        const split = try layout.Plan.resident(&e.cur.st, &e.c, at, if (hasHead(e)) e.cur.st.mtp_len else null, shared);
         plan = split.small;
         full_len = split.small.len + split.latent.len;
     } else {
-        plan = try layout.Plan.init(&e.cur.st, &e.c, at, if (e.mtp) e.cur.st.mtp_len else null, shared);
+        plan = try layout.Plan.init(&e.cur.st, &e.c, at, if (hasHead(e)) e.cur.st.mtp_len else null, shared);
         full_len = plan.len;
     }
     const drafter_from = try drafter_snap.append(e, &plan);
@@ -81,11 +86,16 @@ pub fn keepAs(e: anytype, id: u64) !void {
     errdefer e.gpa.free(cur);
     try pool.move(e.stream, &lease, &plan, true);
     try e.stream.synchronize();
-    e.snaps.putAssumeCapacityNoClobber(id, .{ .lease = lease, .len = plan.len, .full_len = full_len, .pos = at, .mtp_len = e.cur.st.mtp_len, .cur = cur, .bases = .{ e.cur.st.base, e.cur.st.mtp_base }, .shared = plan.shared, .drafter_from = drafter_from, .shared_ids = shared_ids, .home = home });
+    e.snaps.putAssumeCapacityNoClobber(id, .{ .lease = lease, .len = plan.len, .full_len = full_len, .pos = at, .mtp_len = e.cur.st.mtp_len, .cur = cur, .bases = .{ e.cur.st.base, e.cur.st.mtp_base }, .below = prompt_cuts.below(e.cur.cuts.items, @intCast(at)), .shared = plan.shared, .drafter_from = drafter_from, .shared_ids = shared_ids, .home = home });
     if (profiled) {
         const wall_ms: f64 = @as(f64, @floatFromInt(std.Io.Clock.awake.now(e.io).toNanoseconds() - started)) / 1e6;
         std.log.info("glm prof snapshot rank={d} slot={d} id={d} pos={d} bytes={d} parts={d} wall_ms={d:.4}", .{ e.share.rank, e.slot, id, at, plan.len, plan.count, wall_ms });
     }
+}
+
+/// Whether an index ring of `rows` rows based at `base` holds every row up to `len`, as the image's ring bytes do.
+fn ringHolds(base: usize, len: usize, rows: usize) bool {
+    return base <= len and len - base <= rows;
 }
 
 /// A disk read's state: `at`'s pages leased under rank 0's id on each rank, refused by `restore` until `seal`.
@@ -99,30 +109,26 @@ pub fn blankAs(e: anytype, id: u64, at: usize) !void {
     e.snaps.putAssumeCapacityNoClobber(id, .{ .lease = lease, .len = 0, .pos = at, .mtp_len = 0, .cur = cur, .bases = .{ 0, 0 }, .shared = heldPages(e, at) });
 }
 
-/// Whether an index ring of `rows` rows based at `base` holds every row up to `len`, as the image's ring bytes do.
-fn ringHolds(base: usize, len: usize, rows: usize) bool {
-    return base <= len and len - base <= rows;
-}
-
-/// A blank state made whole from its image's words (its bytes are in or follow): a restore takes it from here.
-pub fn seal(e: anytype, id: u64, mtp_len: usize, bases: [2]usize, cur: u64) !void {
+/// A blank state made whole from its image's words, with the cuts digest they carry: a restore takes it from here.
+pub fn seal(e: anytype, id: u64, mtp_len: usize, bases: [2]usize, cur: u64, below: u64) !void {
     const s = e.snaps.getPtr(id) orelse return error.NoKeptState;
     if (s.len != 0) return error.StateKept;
     if (s.cur.len > 64 or (s.cur.len < 64 and cur >> @intCast(s.cur.len) != 0)) return error.DiskWords;
-    const head = if (e.mtp) @min(e.capacity, s.pos + @import("cuda_state.zig").window_rows) else 0;
+    const head = if (hasHead(e)) @min(e.capacity, s.pos + @import("cuda_state.zig").window_rows) else 0;
     if (mtp_len > head) return error.DiskWords;
     const rows = e.cur.st.ring_rows;
     if (!ringHolds(bases[0], s.pos, rows) or !ringHolds(bases[1], mtp_len, rows)) return error.DiskWords;
     if (s.cur.len > 64) return error.SnapshotShape;
     var bits: [64]u1 = @splat(0);
     for (bits[0..s.cur.len], 0..) |*b, i| b.* = @intCast(cur >> @intCast(i) & 1);
-    const n = try layout.Plan.sizeFor(&e.cur.st, &e.c, e.capacity, s.pos, if (e.mtp) mtp_len else null, s.shared, bits[0..s.cur.len]);
+    const n = try layout.Plan.sizeFor(&e.cur.st, &e.c, e.capacity, s.pos, if (hasHead(e)) mtp_len else null, s.shared, bits[0..s.cur.len]);
     if (n == 0 or n > s.lease.ids.items.len * pages.page) return error.SnapshotSize;
     @memcpy(s.cur, bits[0..s.cur.len]);
     s.len = n;
     s.full_len = n;
     s.mtp_len = mtp_len;
     s.bases = bases;
+    s.below = below;
 }
 
 pub fn restore(e: anytype, id: u64) !void {
@@ -136,7 +142,7 @@ pub fn restore(e: anytype, id: u64) !void {
         copyOut(e, e.slot, s.pos);
         const kept = e.snaps.getPtr(id) orelse return error.NoKeptState;
         if (kept.home == null) return restore(e, id);
-        var split = try layout.Plan.residentFor(&e.cur.st, &e.c, kept.pos, if (e.mtp) kept.mtp_len else null, kept.shared, kept.cur);
+        var split = try layout.Plan.residentFor(&e.cur.st, &e.c, kept.pos, if (hasHead(e)) kept.mtp_len else null, kept.shared, kept.cur);
         if (kept.drafter_from != null) _ = try drafter_snap.span(e, &split.small);
         if (split.small.len != kept.len) return error.SnapshotSize;
         errdefer cuda.completion.drain(e.d, e.stream, "a failed GLM resident restore did not drain");
@@ -154,7 +160,7 @@ pub fn restore(e: anytype, id: u64) !void {
     copyOut(e, e.slot, null);
     const kept = e.snaps.getPtr(id) orelse return error.NoKeptState;
     if (kept.len == 0) return error.UnsealedState;
-    var plan = try layout.Plan.initFor(&e.cur.st, &e.c, kept.pos, if (e.mtp) kept.mtp_len else null, kept.shared, kept.cur);
+    var plan = try layout.Plan.initFor(&e.cur.st, &e.c, kept.pos, if (hasHead(e)) kept.mtp_len else null, kept.shared, kept.cur);
     if (kept.drafter_from != null) _ = try drafter_snap.span(e, &plan);
     if (plan.len != kept.len) return error.SnapshotSize;
     errdefer cuda.completion.drain(e.d, e.stream, "a failed GLM snapshot restore did not drain");
@@ -174,7 +180,7 @@ fn residentEligible(e: anytype, slot: u32) bool {
 /// The new lease a save needs; the finished sequence owns the latent prefix without another allocation.
 pub fn residentBytes(e: anytype, at: usize) u64 {
     if (!residentEligible(e, e.slot)) return bytes(e, at);
-    const split = layout.Plan.resident(&e.cur.st, &e.c, at, if (e.mtp) e.cur.st.mtp_len else null, heldPages(e, at)) catch return std.math.maxInt(u64);
+    const split = layout.Plan.resident(&e.cur.st, &e.c, at, if (hasHead(e)) e.cur.st.mtp_len else null, heldPages(e, at)) catch return std.math.maxInt(u64);
     return pages.rounded(std.math.add(usize, split.small.len, drafter_snap.bytes(e)) catch return std.math.maxInt(u64)) catch std.math.maxInt(u64);
 }
 
@@ -248,7 +254,7 @@ fn materialize(e: anytype, id: u64) bool {
     }
     const pool = if (e.snap_pages) |*p| p else return false;
     const st = &e.seqs.items[home].?.st;
-    var plan = layout.Plan.initFor(st, &e.c, s.pos, if (e.mtp) s.mtp_len else null, s.shared, s.cur) catch {
+    var plan = layout.Plan.initFor(st, &e.c, s.pos, if (hasHead(e)) s.mtp_len else null, s.shared, s.cur) catch {
         forget(e, id);
         return false;
     };
@@ -264,7 +270,7 @@ fn materialize(e: anytype, id: u64) bool {
         e.snaps.getPtr(id).?.home = null;
         return true;
     }
-    var small = layout.Plan.residentFor(st, &e.c, s.pos, if (e.mtp) s.mtp_len else null, s.shared, s.cur) catch {
+    var small = layout.Plan.residentFor(st, &e.c, s.pos, if (hasHead(e)) s.mtp_len else null, s.shared, s.cur) catch {
         forget(e, id);
         return false;
     };

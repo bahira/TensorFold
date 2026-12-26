@@ -17,13 +17,16 @@ pub const Ref = struct {
 
 pub const DType = enum {
     bf16,
+    f16,
+    i16,
+    i32,
     f32,
     u8,
 
     pub fn size(d: DType) usize {
         return switch (d) {
-            .bf16 => 2,
-            .f32 => 4,
+            .bf16, .f16, .i16 => 2,
+            .f32, .i32 => 4,
             .u8 => 1,
         };
     }
@@ -56,6 +59,12 @@ pub const Tensor = struct {
 pub const Source = struct {
     ptr: *anyopaque,
     getFn: *const fn (ptr: *anyopaque, name: []const u8, dtype: DType, shape: []const u32, optional: bool) anyerror!?Tensor,
+    /// The copies queued so far are done (`last`: no tensor is read or copied any more).
+    flushedFn: ?*const fn (ptr: *anyopaque, last: bool) void = null,
+
+    pub fn flushed(s: Source, last: bool) void {
+        if (s.flushedFn) |f| f(s.ptr, last);
+    }
 
     pub fn get(s: Source, name: []const u8, dtype: DType, shape: []const u32) !Tensor {
         return (try s.getFn(s.ptr, name, dtype, shape, false)) orelse return error.MissingTensor;

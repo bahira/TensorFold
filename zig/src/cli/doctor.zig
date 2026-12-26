@@ -2,12 +2,15 @@
 const std = @import("std");
 pub const checks = @import("doctor_checks.zig");
 pub const probes = @import("doctor_probes.zig");
+pub const apple_pmp = @import("doctor_apple_pmp.zig");
+pub const live_url = @import("doctor_url.zig");
 const Allocator = std.mem.Allocator;
 
 pub const schema_version: u32 = 1;
 
 pub const usage =
     \\usage: tensorfold doctor [--json] [--port PORT] [--cache-dir DIR] [--spill-dir DIR] [--help]
+    \\       tensorfold doctor --url URL [--model MODEL] [--api-key KEY] [--timeout SEC] [--strict-load] [--json]
     \\
 ;
 
@@ -17,11 +20,17 @@ pub const Options = struct {
     port: u16 = 8080,
     cache_dir: ?[]const u8 = null,
     spill_dir: ?[]const u8 = null,
+    url: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    api_key: ?[]const u8 = null,
+    timeout_s: u32 = live_url.http.default_timeout_s,
+    strict_load: bool = false,
 };
 
 pub const Report = struct {
     arena: std.heap.ArenaAllocator,
     checks: [5]checks.CheckResult,
+    apple_pmp_check: ?apple_pmp.Check = null,
     ok_count: u32 = 0,
     warn_count: u32 = 0,
     fail_count: u32 = 0,
@@ -85,6 +94,28 @@ pub fn parseArgs(args: []const []const u8) ?Options {
             i += 1;
             if (i >= args.len or args[i].len == 0) return null;
             out.spill_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--url")) {
+            i += 1;
+            if (i >= args.len) return null;
+            const trimmed = std.mem.trimEnd(u8, args[i], "/");
+            if (!live_url.http.isValidHttpUrl(trimmed)) return null;
+            out.url = trimmed;
+        } else if (std.mem.eql(u8, arg, "--model")) {
+            i += 1;
+            if (i >= args.len or args[i].len == 0) return null;
+            out.model = args[i];
+        } else if (std.mem.eql(u8, arg, "--api-key")) {
+            i += 1;
+            if (i >= args.len or args[i].len == 0) return null;
+            out.api_key = args[i];
+        } else if (std.mem.eql(u8, arg, "--timeout")) {
+            i += 1;
+            if (i >= args.len) return null;
+            const sec = std.fmt.parseInt(u32, args[i], 10) catch return null;
+            if (sec == 0 or sec > live_url.http.max_timeout_s) return null;
+            out.timeout_s = sec;
+        } else if (std.mem.eql(u8, arg, "--strict-load")) {
+            out.strict_load = true;
         } else {
             return null;
         }
@@ -92,8 +123,17 @@ pub fn parseArgs(args: []const []const u8) ?Options {
     return out;
 }
 
-/// Evaluates all 5 checks into an owned Report; caller reclaims all memory via `Report.deinit()`.
+/// Evaluates all 5 core checks into an owned Report; caller reclaims all memory via `Report.deinit()`.
 pub fn evaluate(backing: Allocator, snap: checks.Snapshot) Allocator.Error!Report {
+    return evaluateWithApplePmp(backing, snap, null);
+}
+
+/// Evaluates core checks plus optional Linux Apple Silicon `apple_pmp` memory DVFS check into an owned Report.
+pub fn evaluateWithApplePmp(
+    backing: Allocator,
+    snap: checks.Snapshot,
+    pmp_info: ?apple_pmp.ApplePmpInfo,
+) Allocator.Error!Report {
     var arena = std.heap.ArenaAllocator.init(backing);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -104,6 +144,7 @@ pub fn evaluate(backing: Allocator, snap: checks.Snapshot) Allocator.Error!Repor
         try checks.evaluateStorage(a, snap.storage),
         try checks.evaluateEnvHygiene(a, snap.env),
     };
+    const pmp_result = if (pmp_info) |info| try apple_pmp.evaluate(a, info) else null;
     var ok_n: u32 = 0;
     var warn_n: u32 = 0;
     var fail_n: u32 = 0;
@@ -112,7 +153,19 @@ pub fn evaluate(backing: Allocator, snap: checks.Snapshot) Allocator.Error!Repor
         .warn => warn_n += 1,
         .fail => fail_n += 1,
     };
-    return .{ .arena = arena, .checks = results, .ok_count = ok_n, .warn_count = warn_n, .fail_count = fail_n };
+    if (pmp_result) |pmp| switch (pmp.status) {
+        .ok => ok_n += 1,
+        .warn => warn_n += 1,
+        .fail => fail_n += 1,
+    };
+    return .{
+        .arena = arena,
+        .checks = results,
+        .apple_pmp_check = pmp_result,
+        .ok_count = ok_n,
+        .warn_count = warn_n,
+        .fail_count = fail_n,
+    };
 }
 
 /// Renders a crisp human-readable terminal diagnostic report with Fix hints under every warn/fail.
@@ -123,6 +176,12 @@ pub fn renderHuman(rep: Report, out: *std.Io.Writer) !void {
         try out.print("{s}{s}{s}: {s}\n", .{ c.status.tag(), pad, c.id.title(), c.summary });
         if (c.detail) |d| try out.print("       {s}\n", .{d});
         if (c.fix) |f| try out.print("       Fix: {s}\n", .{f});
+    }
+    if (rep.apple_pmp_check) |pmp| {
+        const pad = if (pmp.status == .ok) "   " else " ";
+        try out.print("{s}{s}{s}: {s}\n", .{ pmp.status.tag(), pad, pmp.title, pmp.summary });
+        if (pmp.detail) |d| try out.print("       {s}\n", .{d});
+        if (pmp.fix) |f| try out.print("       Fix: {s}\n", .{f});
     }
     try out.print(
         "\nSummary: {d} ok, {d} warning(s), {d} failure(s) (exit {d})\n",
@@ -144,6 +203,16 @@ pub fn renderJsonAlloc(a: Allocator, rep: Report) Allocator.Error![]u8 {
             .fix = c.fix,
         });
     }
+    if (rep.apple_pmp_check) |pmp| {
+        try list.append(a, .{
+            .id = pmp.id,
+            .title = pmp.title,
+            .status = pmp.status.jsonName(),
+            .summary = pmp.summary,
+            .detail = pmp.detail,
+            .fix = pmp.fix,
+        });
+    }
     const payload: JsonReport = .{
         .schema_version = schema_version,
         .status = rep.overallStatus().jsonName(),
@@ -155,7 +224,25 @@ pub fn renderJsonAlloc(a: Allocator, rep: Report) Allocator.Error![]u8 {
 }
 
 /// Evaluates and prints a report for an injected Snapshot, reclaiming all allocations before returning.
-pub fn runWithSnapshot(a: Allocator, out: *std.Io.Writer, err: *std.Io.Writer, args: []const []const u8, snap: checks.Snapshot) !u8 {
+pub fn runWithSnapshot(
+    a: Allocator,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+    args: []const []const u8,
+    snap: checks.Snapshot,
+) !u8 {
+    return runWithSnapshotAndPmp(a, out, err, args, snap, null);
+}
+
+/// Evaluates and prints a report for an injected Snapshot and optional Linux Apple Silicon PMP probe.
+pub fn runWithSnapshotAndPmp(
+    a: Allocator,
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+    args: []const []const u8,
+    snap: checks.Snapshot,
+    pmp_info: ?apple_pmp.ApplePmpInfo,
+) !u8 {
     const opts = parseArgs(args) orelse {
         try err.writeAll(usage);
         return 2;
@@ -164,7 +251,7 @@ pub fn runWithSnapshot(a: Allocator, out: *std.Io.Writer, err: *std.Io.Writer, a
         try out.writeAll(usage);
         return 0;
     }
-    var rep = try evaluate(a, snap);
+    var rep = try evaluateWithApplePmp(a, snap, pmp_info);
     defer rep.deinit();
     if (opts.json) {
         const json = try renderJsonAlloc(a, rep);
@@ -192,11 +279,25 @@ pub fn run(a: Allocator, io: std.Io, out: *std.Io.Writer, err: *std.Io.Writer, e
         try out.writeAll(usage);
         return 0;
     }
+    if (opts.url) |target_url| {
+        return live_url.run(a, io, out, env, .{
+            .url = target_url,
+            .model = opts.model,
+            .api_key = opts.api_key,
+            .timeout_s = opts.timeout_s,
+            .strict_load = opts.strict_load,
+            .json = opts.json,
+        });
+    }
     var owned = try collectLocal(a, io, env, opts);
     defer owned.deinit();
-    return runWithSnapshot(a, out, err, args, owned.snapshot);
+    var pmp = try apple_pmp.probeLocal(a, io);
+    defer pmp.deinit(a);
+    return runWithSnapshotAndPmp(a, out, err, args, owned.snapshot, pmp.info);
 }
 
 test {
     _ = @import("doctor_test.zig");
+    _ = @import("doctor_apple_pmp.zig");
+    _ = @import("doctor_url_test.zig");
 }

@@ -1,9 +1,17 @@
 const std = @import("std");
+const json = @import("json");
 const stream = @import("core").stream_tool;
 const chat = @import("chat.zig");
+const tool_params = @import("tool_params.zig");
 
 /// Decided before any output: a late fallback could not take back events already streamed.
 pub fn eligible(g: anytype) bool {
+    // Thinking calls need the final close/answer context before the parser can decide their channel.
+    if (comptime @hasField(@TypeOf(g.*), "thinking")) if (g.thinking) return false;
+    return eligibleBytes(g);
+}
+
+fn eligibleBytes(g: anytype) bool {
     const sink = g.sink orelse return false;
     if (sink.stream_event == null or g.tools.len == 0 or g.single or (@hasField(@TypeOf(g.*), "loop_guard") and g.loop_guard) or g.lp != null or g.recipient != null) return false;
     const t = g.srv.text;
@@ -25,6 +33,37 @@ pub fn eligible(g: anytype) bool {
     return false;
 }
 
+/// Preserve the former exact-byte stream's end classification when thinking requires deferred channel parsing.
+pub fn deferredReason(g: anytype, raw: []const u8, natural: []const u8) chat.Failure![]const u8 {
+    if (!g.thinking or !eligibleBytes(g) or !std.mem.eql(u8, natural, "stop") or g.stops.matched(raw) != null) return natural;
+    const Flags = struct {
+        cut: bool = false,
+        fn emit(ctx: *anyopaque, event: stream.StreamEvent) stream.Sink.Error!void {
+            const flags: *@This() = @ptrCast(@alignCast(ctx));
+            if (event == .truncated) switch (event.truncated.reason) {
+                .partial_tool_header, .unclosed_tool_call => flags.cut = true,
+                else => {},
+            };
+        }
+    };
+    var parser = stream.StreamParser.init(g.a, .{ .starts_in_thinking = true }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return natural;
+    };
+    defer parser.deinit();
+    var flags: Flags = .{};
+    const sink: stream.Sink = .{ .ctx = &flags, .emitFn = Flags.emit };
+    parser.feed(raw, sink) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return natural;
+    };
+    parser.finish(sink) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return natural;
+    };
+    return if (flags.cut) "length" else natural;
+}
+
 /// The parser owns every stop and boundary decision; a chunk's events wait for its token frame, then go out.
 pub const Stream = struct {
     parser: stream.StreamParser,
@@ -40,11 +79,14 @@ pub const Stream = struct {
     stop_index: ?u32 = null,
 
     pub fn init(g: anytype) error{OutOfMemory}!Stream {
+        const typer = try g.a.create(Typer);
+        typer.* = .{ .a = g.a, .schemas = try tool_params.schemas(g.a, g.tools) };
         return .{
             .parser = stream.StreamParser.init(g.srv.gpa, .{
                 .stop_sequences = g.stops.strings,
                 .think = true,
                 .starts_in_thinking = g.thinking,
+                .typer = typer.typer(),
             }) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => unreachable,
@@ -114,17 +156,24 @@ pub const Stream = struct {
     }
 
     /// Sends the events the committed tokens settled, after the chunk's own token frame.
-    pub fn flush(s: *Stream, g: anytype) chat.Failure!void {
+    pub fn flush(s: *Stream, g: anytype) chat.Failure!bool {
         defer {
             s.held = .empty;
             _ = s.chunk.reset(.retain_capacity);
         }
-        for (s.held.items) |e| s.output.stream_event.?(s.output.ctx, e) catch return s.failure(g, error.Disconnected);
+        if (s.refused) return false;
+        var wrote = false;
+        for (s.held.items) |e| {
+            s.output.stream_event.?(s.output.ctx, e) catch return s.failure(g, error.Disconnected);
+            if (e != .stop_matched) wrote = true;
+        }
+        return wrote;
     }
 
     pub fn finish(s: *Stream, g: anytype) chat.Failure!void {
+        if (s.refused) return error.Failed;
         s.parser.finish(s.sink()) catch |e| return s.failure(g, e);
-        try s.flush(g);
+        if (try s.flush(g)) g.wrote_ns = @import("clock.zig").nowNs(g.srv.io);
         if (s.refused) return error.Failed;
     }
 
@@ -149,5 +198,34 @@ pub const Stream = struct {
                 break :blk error.Cancelled;
             },
         };
+    }
+};
+
+/// `<parameter=K>` values read by the offered schemas as the whole reply reads them (`tool_parse.functionBlock`).
+const Typer = struct {
+    a: std.mem.Allocator,
+    schemas: tool_params.Schemas,
+    /// The schema of the value `typed` accepted last; the parser encodes that value before it opens another.
+    current: tool_params.Schema = undefined,
+
+    fn typer(t: *Typer) stream.Typer {
+        return .{ .ctx = t, .typedFn = typed, .encodeFn = encode };
+    }
+
+    /// Held only where `decode` may read the text as another type; the normalize opt-in needs no more.
+    fn typed(ctx: *anyopaque, name: []const u8, key: []const u8) error{OutOfMemory}!bool {
+        const t: *Typer = @ptrCast(@alignCast(ctx));
+        t.current = try tool_params.schemaOf(&t.schemas, name, key, t.a);
+        return tool_params.schemaTakesJson(t.a, t.current);
+    }
+
+    /// Strict JSON: a non-finite number keeps the model's text as a string, a lone surrogate goes out escaped.
+    fn encode(ctx: *anyopaque, value: []const u8) error{OutOfMemory}![]const u8 {
+        const t: *Typer = @ptrCast(@alignCast(ctx));
+        const decoded = try tool_params.decode(t.a, value, t.current, true);
+        const v: json.Value = if (tool_params.finite(decoded)) decoded else .{ .string = value };
+        const text = try json.stringify(t.a, v, .{ .ascii = false, .compact = true });
+        if (std.unicode.utf8ValidateSlice(text)) return text;
+        return json.stringify(t.a, v, .{ .ascii = true, .compact = true });
     }
 };

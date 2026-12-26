@@ -20,6 +20,7 @@ pub const Job = struct {
     /// the family's proposer (LaneHost.proposers), in place of `proposer`
     custom: ?lanes.proposer.Proposer = null,
     patterns: ?*lanes.proposer.Pair = null,
+    tail_patterns: lanes.tail_pattern.Wrapper = undefined,
     delivered: usize = 0,
     started: bool = false,
     prefill_sent: bool = false, // a lone driver's prefilled event went out
@@ -36,6 +37,7 @@ pub const Job = struct {
     load: @import("lane_host_load.zig").Pass = .{}, // this attempt's prompt pass in the load ledger
     prefilled: ?i96 = null,
     entry: ?*pc.Entry = null, // the kept state the backend restores, until its prompt pass reports
+    materialized_saved: ?pc.Saved = null, // temporary native Saved decoded from CompressedSnapshots for async restore
     lent: ?u64 = null, // a filling job's kept state (its serial), given back until its first call borrows it again
     cache_promise: @import("prompt_cache_reserve.zig").Room = .{}, // net room for this pass, until kept or ended
     scoped: ?*@import("handover_stores.zig").Slot = null, // #2349: its handover scope's store, held while it runs
@@ -67,6 +69,7 @@ pub const Job = struct {
     cut: [1]u32 = .{0}, // a handoff request's one chunk start: its prompt's last token
     adaptive_draft: ?@import("agent_loop/runtime_wiring.zig").AdaptiveDraftAdapter = null,
     spf_wait_ticks: u64 = 0,
+    packed_pass: bool = false,
 
     /// Enables the opt-in adaptive speculative draft-length controller on this job's stream.
     pub fn enableAdaptiveDraft(job: *Job, cfg: @import("agent_loop/adaptive_draft.zig").Config, hint: @import("agent_loop/adaptive_draft.zig").ShapeHint) !void {
@@ -136,7 +139,11 @@ pub const Job = struct {
             return;
         }
         if (job.request.scope != 0) { // #2349: its scope's own store, never the shared queue's
-            if (job.promptStore()) |store| _ = store.keepBornFrame(job.cacheKey(), job.request.bornLen(), at, s, job.request.chunks, job.host.spans(job.request), job.request.images, job.frame);
+            const store = job.promptStore() orelse return;
+            const previous_spliced = store.keep_spliced; // a spliced prefix's keeps stay spliced: never exported
+            store.keep_spliced = s.reuse.spliced;
+            defer store.keep_spliced = previous_spliced;
+            _ = store.keepBornFrame(job.cacheKey(), job.request.bornLen(), at, s, job.request.chunks, job.host.spans(job.request), job.request.images, job.frame);
             return;
         }
         const store = job.host.cache orelse return;
@@ -163,8 +170,17 @@ pub const Job = struct {
         _ = store.keepBornFrame(job.cacheKey(), job.request.bornLen(), at, s, job.request.chunks, job.host.spans(job.request), job.request.images, job.frame);
     }
 
+    /// Releases any native snapshot temporarily materialized from lossless compressed RAM for this job.
+    pub fn dropMaterialized(job: *Job) void {
+        const mat = job.materialized_saved orelse return;
+        job.materialized_saved = null;
+        if (job.started and job.stream.reuse.saved == mat) job.stream.reuse.saved = null;
+        if (job.promptStore()) |store| if (store.ram_compress) |rc| rc.dropMaterialized(mat);
+    }
+
     /// Report a restored prefix or its failed copy; an untouched prefix remains kept.
     pub fn reported(job: *Job) void {
+        job.dropMaterialized();
         @import("lane_remote.zig").drop(job);
         @import("lane_export.zig").unexported(job);
         const e = job.entry orelse return;
@@ -179,6 +195,7 @@ pub const Job = struct {
     /// Queue for filling: return its kept state to the store until its first call, leaving none pinned.
     pub fn lending(job: *Job) *Job {
         if (job.request.scope != 0) return job; // #2349: a scoped job keeps its borrow, so no lookup again finds a shorter state
+        job.dropMaterialized();
         const e = job.entry orelse return job;
         const store = job.host.cache orelse return job;
         if (e.serial == 0) return job; // not the index's (it numbers every entry it adds): the borrow stays
@@ -194,6 +211,15 @@ pub const Job = struct {
         job.lent = null;
         const store = job.host.cache orelse return;
         if (store.reborrow(serial)) |e| {
+            if (store.ram_compress) |rc| {
+                const mat = rc.materialize(e.saved) catch |err| {
+                    store.resumedWithReason(e, job.cacheKey(), err);
+                    @import("lane_stream.zig").lookAgain(job.host, job);
+                    return;
+                };
+                job.materialized_saved = mat;
+                if (job.started) job.stream.reuse.saved = mat;
+            }
             job.entry = e;
             return;
         }

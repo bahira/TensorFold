@@ -165,8 +165,7 @@ pub const Served = struct {
     slot_drafts: bool,
     group: u32,
     graphs: graphs.Settings,
-    /// TF_DSV41_PREFILL=replay: the decoder pass's programs too
-    replay: bool = false,
+    mode: @import("serve_knobs.zig").PrefillMode = .full, // TF_DSV41_PREFILL: replay's decoder pass programs too, or the cone's
     /// TF_DSV41_PIECE_RUNS / TF_DSV41_REPLAY_RUNS (several slots, replay): the multi-segment runs' programs too
     runs: bool = false,
     replay_runs: bool = false,
@@ -197,6 +196,7 @@ pub const Served = struct {
         if (try knobs.indexBudget(&knobs.env)) |b| o.index_budget = b;
         // TF_DSV41_MHC_PFDEC: its norm is `_finish_k` without COEF at the windows it covers
         o.mhc_pf_rows = try knobs.mhcPfRows(&knobs.env);
+        if (try knobs.prefillMode(&knobs.env) == .cone) o.stash_rows = try @import("cone.zig").ring(&.{}); // as serve_knobs_apply
         const drafts = try envOn("TF_DSV41_DRAFTS", true);
         o.taps = drafts;
         o.pool = try poolFromEnv(o.limit, o.world);
@@ -211,7 +211,7 @@ pub const Served = struct {
             .slot_drafts = drafts and slots > 1 and (try rows_mod.enabled()),
             .group = try rows_mod.groupFromEnv((Config{}).dspark_block),
             .graphs = try graphs.Settings.fromEnvOr(true),
-            .replay = try knobs.prefillMode(&knobs.env) == .replay,
+            .mode = try knobs.prefillMode(&knobs.env),
             .runs = slots > 1 and try envOn("TF_DSV41_PIECE_RUNS", false) and try knobs.prefillMode(&knobs.env) == .replay,
             .replay_runs = slots > 1 and try envOn("TF_DSV41_REPLAY_RUNS", false) and try knobs.prefillMode(&knobs.env) == .replay,
             .images = try @import("sys").environment.read(u64, "TF_DSV41_IMAGES", 0) == 1,
@@ -226,7 +226,7 @@ pub fn poolFromEnv(limit: i64, world: u32) !?block.Pool {
     const ko = try kvs.optionsFromEnv(@intCast(limit), world);
     if (!(force orelse (ko != null))) return null;
     const pages = @divExact(limit, block.Pool.page);
-    const split = if (ko) |k| k.split else try envOn("TF_DSV41_KV_SPLIT", false);
+    const split = if (ko) |k| k.split else try kvs.splitFromEnv(@intCast(world));
     return .{
         .comp_pages = if (split) @divExact(pages, 2) + 2 else pages + 1,
         .ik_pages = pages + 1,
@@ -451,7 +451,9 @@ fn prompts(gpa: std.mem.Allocator, a: std.mem.Allocator, n: *Needs, cfg: *const 
         if (!(try seen.getOrPut(a, f)).found_existing) try starts.append(a, s);
     }
     for (starts.items) |s0| {
-        try @import("aot_sweep.zig").sweepPrefill(n, cfg, w, sv.o, layers, s0, @min(P, sv.o.limit - s0));
+        const seg = @min(P, sv.o.limit - s0);
+        try @import("aot_sweep.zig").sweepPrefill(n, cfg, w, sv.o, layers, s0, seg);
+        if (sv.mode == .cone) try @import("aot_sweep.zig").sweepCone(gpa, n, cfg, w, sv.o, layers[try ced.decoderStart(cfg)..], s0, seg);
         try log.print("aot-needs: prefill from {d}, {d} programs, {d} variants\n", .{ s0, n.programs, n.keys.count() });
         try log.flush();
     }
@@ -480,16 +482,11 @@ fn prompts(gpa: std.mem.Allocator, a: std.mem.Allocator, n: *Needs, cfg: *const 
     }
     if (sv.images) try images(gpa, n, cfg, w, sv, layers, starts.items, log);
     // CED replay's decoder pass: n > 128 replays 127 rows ending at n - 1 (the scan), shorter ones n - 1 rows from 0
-    if (sv.replay) {
+    if (sv.mode == .replay) {
         const dec = layers[try ced.decoderStart(cfg)..];
         const c: Ctx = .{ .cfg = cfg, .w = w, .o = sv.o, .layers = dec, .rows = ced.keep };
         try scan(n, .{ .ctx = &c, .emit = decoderAt }, ced.keep, sv.o.limit - 1);
-        var m: i64 = 1;
-        while (m < ced.keep) : (m += 1) {
-            var pa = std.heap.ArenaAllocator.init(gpa);
-            defer pa.deinit();
-            _ = try n.program(try block_prefill.emitReplay(pa.allocator(), cfg, w, sv.o, dec, m, 0, .decoder));
-        }
+        try @import("aot_sweep.zig").sweepReplayShort(gpa, n, cfg, w, sv.o, dec, ced.keep);
         try log.print("aot-needs: CED decoder, {d} programs, {d} variants\n", .{ n.programs, n.keys.count() });
         try log.flush();
         if (sv.replay_runs) {
@@ -522,7 +519,7 @@ fn images(gpa: std.mem.Allocator, n: *Needs, cfg: *const Config, w: *const block
     for (starts) |s0| {
         try @import("aot_sweep.zig").sweepPrefill(n, cfg, w, o, layers, s0, @min(P, sv.o.limit - s0));
     }
-    if (sv.replay) {
+    if (sv.mode == .replay) {
         const dec = layers[try ced.decoderStart(cfg)..];
         var m: i64 = 1;
         while (m <= ced.keep) : (m += 1) {

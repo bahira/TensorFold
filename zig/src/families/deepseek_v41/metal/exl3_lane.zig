@@ -7,10 +7,12 @@ pub const x3_fast = @import("exl3_proj").exl3_fast;
 pub const x3_to = @import("exl3_proj").exl3_tensorops;
 pub const x3_to_moe = @import("exl3_proj").exl3_tensorops_moe;
 const x3_fd = @import("exl3_proj").exl3_fast_decode;
+const x3_wave = @import("exl3_proj").exl3_projection_wave;
 const xe = @import("experts_exl3.zig");
 const reglean = @import("exl3_reglean.zig");
 const glue = @import("glue.zig");
 const x3_dec = @import("exl3_decode_lane.zig");
+pub const exact_dense = @import("exl3_exact_dense.zig");
 
 pub const Mode = x3_to.Mode;
 
@@ -33,7 +35,7 @@ pub const LoadOptions = struct {
     fast_moe: bool = false,
     /// Optional `TF_EXL3_FAST_MOE128={0,1}` override; `null` uses chip-aware auto-dispatch.
     moe128: ?bool = null,
-    /// TF_EXL3_ROW_SPLIT_K: K slices for the opt-in Split-K Compensated TwoSum; 0 keeps the default.
+    /// Split-K Compensated TwoSum slices; 0 keeps tf_exl3_matmul_row (the server passes TF_EXL3_ROW_SPLIT_K).
     split_k: u32 = 0,
     /// TF_EXL3_PREFILL_TENSOROPS: off, twosum (BK=16 TwoSum), or turbo (Stage 3B-Plus) prefill; default off.
     prefill_tensorops: Mode = .off,
@@ -41,6 +43,8 @@ pub const LoadOptions = struct {
     reglean: bool = false,
     /// TF_EXL3_FAST_DECODE: compensated-TwoSum mul1 SWAR 1-8-row decode; default on; =0 exact.
     fast_decode: bool = true,
+    /// TF_DSV41_EXL3_EXACT: decode's dense mcg sums on the tensor units in the default walk's bits (default off).
+    exact: bool = false,
 };
 
 pub const Pipes = struct {
@@ -51,6 +55,8 @@ pub const Pipes = struct {
     tensorops: ?x3_to.Pipelines = null,
     tensorops_moe: ?x3_to_moe.Pipelines = null,
     fast_decode: ?x3_fd.Pipelines = null,
+    /// the opt-in bit-exact tensor-unit lane with its copies and column norms; null leaves every launch as it was
+    exact: ?exact_dense.Lane = null,
 
     pub fn load(device: mtl.Device) !Pipes {
         return loadWith(device, .{});
@@ -103,10 +109,12 @@ pub const Pipes = struct {
             };
         }
         errdefer if (fd) |*q| q.deinit();
-        return .{ .proj = rows, .gate_up = pair, .experts = ex_p, .fast = fp, .tensorops = to, .tensorops_moe = tom, .fast_decode = fd };
+        const xl: ?exact_dense.Lane = if (opts.exact) try exact_dense.Lane.load(device, &rows) else null;
+        return .{ .proj = rows, .gate_up = pair, .experts = ex_p, .fast = fp, .tensorops = to, .tensorops_moe = tom, .fast_decode = fd, .exact = xl };
     }
 
     pub fn deinit(p: *Pipes) void {
+        if (p.exact) |*l| l.deinit();
         if (p.fast) |*fp| fp.deinit();
         if (p.tensorops_moe) |*tp| tp.deinit();
         if (p.tensorops) |*tp| tp.deinit();
@@ -137,7 +145,7 @@ pub fn canFastExperts(t: xe.Tables, hidden: u32, expert_width: u32, topk: u32, r
 }
 
 /// Each linear's K x N of an EXL3 pack: the kernels decode whole 128-value Hadamard blocks on both sides.
-fn shapes(c: *const Config, out: *[11][2]usize) []const [2]usize {
+pub fn shapes(c: *const Config, out: *[11][2]usize) []const [2]usize {
     const kg = @as(usize, c.heads) / c.o_groups * c.head_dim;
     out[0..10].* = .{
         .{ c.hidden, c.q_lora },                          .{ c.hidden, c.head_dim },
@@ -275,7 +283,21 @@ pub fn projWaveBatch(p: *const Pipes, e: mtl.ComputeEncoder, items: []const Wave
             return;
         }
     }
+    if (try walkWave(p, e, items, rows, scratch, trail_barrier)) return;
     for (items) |it| try proj(p, e, it.m, it.in, it.out, rows, it.f32_out, scratch);
+}
+
+/// Rows of a wave on the exact lane (decode's verify launches); the scratch of 256 rows holds eight such launches.
+pub const wave_max_rows = 16;
+/// A wave no fast kernel takes, its stages side by side on the exact lane in `proj`'s bytes; false: not taken.
+pub fn walkWave(p: *const Pipes, e: mtl.ComputeEncoder, items: []const Wave, rows: u32, scratch: Ref, trail_barrier: bool) !bool {
+    if (p.tensorops != null or rows > wave_max_rows or items.len > x3_wave.max_items) return false;
+    var v: [x3_wave.max_items]x3_wave.Item = undefined;
+    for (items, 0..) |it, i| {
+        if (p.fast_decode != null and x3_fd.eligible(it.m, rows) and it.m.n % 128 == 0) return false;
+        v[i] = .{ .m = it.m, .x = view(it.in), .y = view(it.out), .f32_out = it.f32_out };
+    }
+    return x3_wave.encode(&p.proj, e, v[0..items.len], rows, view(scratch), trail_barrier);
 }
 
 /// The shared expert's w1 and w3 on x [rows][k], its clamped SwiGLU into y and that SwiGLU's act_quant into yq.
@@ -308,7 +330,7 @@ pub fn gateUp(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, in
     }
 }
 
-/// The exact TwoSum routed experts of up to 16 rows: gate and up with the route weight inside, then down into `out`.
+/// Exact TwoSum routed experts up to 16 rows: gate and up include the route weight, then down into `out`.
 pub fn experts(p: *const Pipes, e: mtl.ComputeEncoder, in: Ref, t: xe.Tables, r: xe.Route, act: Ref, out: Ref, scratch: Ref, c: xe.Call, limit: f32) !void {
     try xe.check(c, t);
     xe.up(&p.experts, e, cast(in), t, r, cast(act), cast(scratch), c, limit);
@@ -371,8 +393,16 @@ pub fn expertsTensorOps(
     });
 }
 
+/// A combine's hyper-connection post, written by the same launch as the combine (see expertsFastPost).
+pub const HcPost = x3_fast.encode.HcPost;
+
 /// Fast Metal 3.2 routed MoE (chip-aware W=8/moe128) with fused rot_swiglu_prerotate and rot_combine.
-pub fn expertsFast(
+pub fn expertsFast(fp: *const x3_fast.Pipelines, e: mtl.ComputeEncoder, in: Ref, t: xe.Tables, picks: Ref, wts: Ref, shared_down: Ref, out: Ref, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32, has_shared: bool) !void {
+    return expertsFastPost(fp, e, in, t, picks, wts, shared_down, out, scratch, rows, hidden, expert_width, topk, limit, has_shared, null);
+}
+
+/// expertsFast whose combine, given `hc`, also writes the hyper-connection post of its output in the same launch.
+pub fn expertsFastPost(
     fp: *const x3_fast.Pipelines,
     e: mtl.ComputeEncoder,
     in: Ref,
@@ -388,6 +418,7 @@ pub fn expertsFast(
     topk: u32,
     limit: f32,
     has_shared: bool,
+    hc: ?x3_fast.encode.HcPost,
 ) !void {
     const slots: usize = @as(usize, rows) * topk;
     const gu_slots: usize = slots * 2;
@@ -397,6 +428,16 @@ pub fn expertsFast(
     const routes_bytes = x3_fast.align16(gu_slots * 4);
     const fused_ids = at(scratch, tail_off);
     const fused_sources = at(scratch, tail_off + routes_bytes);
+    // two rows and up of a halves-5 mcg table group by expert; the plans take the bucketed planner's unused bytes
+    const grouped = t.h5_mcg and rows >= 2 and slots <= x3_fast.moe_rows_max_slots and !fp.prefer_moe128;
+    const dn_plan = at(scratch, tail_off - x3_fast.moe_plan_bytes);
+    const gu_plan = at(dn_plan, x3_fast.moe_rows_plan_bytes);
+    if (grouped) try x3_fast.encode.encodeRowsPlan(fp, e, view(picks), view(dn_plan), .{
+        .slots = @intCast(slots),
+        .experts = t.count,
+        .gu_n = expert_width,
+        .dn_n = hidden,
+    });
 
     x3_fast.encode.encodeGateUpRoutes(fp, e, view(picks), view(fused_ids), view(fused_sources), .{
         .rows = rows,
@@ -418,7 +459,7 @@ pub fn expertsFast(
         .input_rows = rows,
         .output_rows = gu_slots,
         .routes = .{ .ids = view(fused_ids), .repeat = 1 },
-    }, .{ .no_epilogue = true });
+    }, .{ .no_epilogue = true, .no_mul1 = t.no_mul1, .h5_mcg = t.h5_mcg, .rows_plan = if (grouped) view(gu_plan) else null });
 
     const gu_sums_off = try x3_fast.sumsOffset(hidden, gu_slots);
     const gu_sums_gate = at(scratch, gu_sums_off);
@@ -458,10 +499,10 @@ pub fn expertsFast(
         .input_rows = slots,
         .output_rows = slots,
         .routes = .{ .ids = view(picks), .repeat = 1 },
-    }, .{ .prerotated = true, .no_epilogue = true });
+    }, .{ .prerotated = true, .no_epilogue = true, .no_mul1 = t.no_mul1, .h5_mcg = t.h5_mcg, .rows_plan = if (grouped) view(dn_plan) else null });
 
     const dn_sums_off = try x3_fast.sumsOffset(expert_width, slots);
-    x3_fast.encode.encodeRotCombine(
+    x3_fast.encode.encodeRotCombineTail(
         fp,
         e,
         view(at(scratch, dn_sums_off)),
@@ -469,6 +510,7 @@ pub fn expertsFast(
         view(picks),
         down_desc,
         view(out),
+        hc,
         .{
             .rows = rows,
             .n = hidden,
@@ -487,6 +529,37 @@ pub fn moeFastDecode(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Mat
     const fp = if (p.fast) |*q| q else return error.UnsupportedExl3FastDecode;
     return x3_dec.moeFastDecode(fd, fp, &p.proj, &p.gate_up, e, w1, w3, w2, t, in, picks, wts, sact, sactq, sout, out, scratch, rows, hidden, expert_width, topk, limit);
 }
+/// The overlap schedule's pure gate: fast pipelines plus every shape and scratch constraint.
+pub fn fastDecodeEligible(p: *const Pipes, w1: Matrix, w3: Matrix, w2: Matrix, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32) bool {
+    if (p.fast == null or p.fast_decode == null) return false;
+    return x3_dec.eligible(w1, w3, w2, rows, hidden, expert_width, topk, scratch);
+}
+
+/// The shared w1/w3 sum slices for the overlap schedule's first two waves.
+pub fn fastDecodeSharedViews(w1: Matrix, w2: Matrix, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32) !x3_dec.SharedViews {
+    return x3_dec.sharedViews(w1, w2, rows, hidden, expert_width, topk, scratch);
+}
+
+/// One shared projection's fast-decode sums; the caller places the barrier for the wave.
+pub fn fastDecodeSums(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, sums: x3.View, rows: u32) !void {
+    const fd = if (p.fast_decode) |*q| q else return error.UnsupportedExl3FastDecode;
+    try x3_fd.encodeSums(fd, e, m, view(in), sums, rows);
+}
+
+/// The overlap schedule after its first two waves (exl3_decode_lane.zig holds the stages).
+pub fn moeFastDecodeRest(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, w2: Matrix, t: xe.Tables, in: Ref, picks: Ref, wts: Ref, sact: Ref, sactq: Ref, sout: Ref, out: Ref, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32) !void {
+    const fd = if (p.fast_decode) |*q| q else return error.UnsupportedExl3FastDecode;
+    const fp = if (p.fast) |*q| q else return error.UnsupportedExl3FastDecode;
+    return x3_dec.moeFastDecodeRest(fd, fp, &p.proj, &p.gate_up, e, w1, w3, w2, t, in, picks, wts, sact, sactq, sout, out, scratch, rows, hidden, expert_width, topk, limit);
+}
+
+/// moeFastDecodeRest whose combine, given `hc`, also writes the hyper-connection post of its output.
+pub fn moeFastDecodeRestPost(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, w2: Matrix, t: xe.Tables, in: Ref, picks: Ref, wts: Ref, sact: Ref, sactq: Ref, sout: Ref, out: Ref, scratch: Ref, rows: u32, hidden: u32, expert_width: u32, topk: u32, limit: f32, hc: ?x3_fast.encode.HcPost) !void {
+    const fd = if (p.fast_decode) |*q| q else return error.UnsupportedExl3FastDecode;
+    const fp = if (p.fast) |*q| q else return error.UnsupportedExl3FastDecode;
+    return x3_dec.moeFastDecodeRestPost(fd, fp, &p.proj, &p.gate_up, e, w1, w3, w2, t, in, picks, wts, sact, sactq, sout, out, scratch, rows, hidden, expert_width, topk, limit, hc);
+}
+
 fn cast(r: Ref) xe.Ref {
     return .{ .buf = r.buf, .off = r.off };
 }

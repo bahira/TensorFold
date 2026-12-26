@@ -1,4 +1,4 @@
-//! `zig build -Dgpu=<gpu>`: one stripped server for one hardware GPU, every model family, nothing else.
+//! `zig build -Dgpu=<gpu>`: one stripped server for one hardware GPU, plus the Clef 2 library on Spark.
 const std = @import("std");
 const catalog = @import("cuda_kernels.zig");
 const product_gpu = @import("product_gpu.zig");
@@ -98,6 +98,7 @@ fn refusal(b: *std.Build, name: []const u8, gpu: ?Gpu, o: Options) ?[]const u8 {
 
 /// Every refusal waits for install step (fail step it depends on), so `--help`, `-l` and `uninstall` always work.
 pub fn build(b: *std.Build, name: []const u8) void {
+    const myelin_opt = @import("myelin_opt.zig").Config.init(b);
     const gpu = parseGpu(name);
     const o = Options.declare(b);
     if (refusal(b, name, gpu, o)) |why| return b.getInstallStep().dependOn(&b.addFail(why).step);
@@ -105,6 +106,7 @@ pub fn build(b: *std.Build, name: []const u8) void {
     build_options.addOption([]const u8, "version", o.version orelse @import("../../build.zig.zon").version);
     build_options.addOption(bool, "is_release", o.version != null);
     build_options.addOption(bool, "slide_test_hooks", false);
+    build_options.addOption(bool, "myelin", myelin_opt.enabled);
     build_options.addOption(u64, "mem_governor_budget", o.mem_governor_budget);
     const exe = switch (gpu.?) {
         .cuda => |sm| cudaServer(b, o, build_options, sm),
@@ -121,14 +123,39 @@ pub fn build(b: *std.Build, name: []const u8) void {
     @import("checkpoint_config.zig").wire(b);
     @import("save_guard.zig").wire(b);
     @import("bf16_round.zig").wire(b, null);
+    @import("kv_compress_lossless_host.zig").wire(b);
     @import("tfq3_format.zig").wire(b, null);
     @import("qwen35_layers.zig").wire(b, null);
+    myelin_opt.wire(b);
 }
 
 /// The development `native` server for one SM, with every image built for it (nvcc) or checked (prebuilt).
 fn cudaServer(b: *std.Build, o: Options, build_options: *std.Build.Step.Options, sm: []const u8) *std.Build.Step.Compile {
     @import("tp.zig").configureProduct(b, o.nvcc, sm);
     return cudaProduct(b, o.target, o.optimize, o.nvcc, o.prebuilt, build_options, sm, o.dspark16);
+}
+
+/// Clef 2 calls host-side cuBLAS, so its CUDA implementation lives beside the server.
+fn installClefCuda(b: *std.Build, nvcc: ?[]const u8, version: ?std.Build.LazyPath, guard: ?*std.Build.Step, prebuilt: ?[]const u8) void {
+    const name = "libclef_cuda.so";
+    const library = if (nvcc) |tool| blk: {
+        // sm_121a: the fast tier's block-scaled tensor-core instructions are architecture-specific.
+        const run = b.addSystemCommand(&.{ tool, "-gencode=arch=compute_121a,code=sm_121a", "-std=c++17", "-O3", "-Xcompiler=-fPIC", "--shared", "--cudart=shared" });
+        if (guard) |g| run.step.dependOn(g);
+        run.addFileInput(version.?);
+        run.addFileArg(b.path("tools/clef2_cuda/clef_cuda.cu"));
+        run.addFileInput(b.path("tools/clef2_cuda/shares.h"));
+        for ([_][]const u8{ "common", "attention", "delta", "delta_fused", "experts", "flash", "mix_fast", "moe_mx8", "ple" }) |header|
+            run.addFileInput(b.path(b.fmt("tools/clef2_cuda/{s}.cuh", .{header})));
+        run.addArgs(&.{ "-lcublas", "-o" });
+        break :blk run.addOutputFileArg(name);
+    } else if (prebuilt) |dir| blk: {
+        // Existing fatbin bundles without Clef 2 still build the server.
+        const path = b.pathJoin(&.{ dir, name });
+        std.Io.Dir.cwd().access(b.graph.io, path, .{}) catch return;
+        break :blk b.graph.cwdRelativePath(path);
+    } else return;
+    b.getInstallStep().dependOn(&b.addInstallFile(library, "native/bin/" ++ name).step);
 }
 
 /// The CUDA server; with neither nvcc nor prebuilt images, every image is an empty file, for a compile-only check.
@@ -140,6 +167,8 @@ fn cudaProduct(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         break :blk run.captureStdOut(.{});
     } else null;
     const compiler_check: ?*std.Build.Step = if (version) |v| @import("cuda_compiler.zig").checkStep(b, v, sm, false) else null;
+    if (std.mem.eql(u8, sm, "121") and target.result.os.tag == .linux and (target.query.isNative() or prebuilt != null))
+        installClefCuda(b, nvcc, version, compiler_check, prebuilt);
     const target_sm = catalog.Target.parse(sm);
     var images: [catalog.kernels.len]?std.Build.LazyPath = @splat(null);
     const check = b.addRunArtifact(b.addExecutable(.{ .name = "check-product-fatbins", .root_module = b.createModule(.{ .root_source_file = b.path("zig/build/check_product_fatbins.zig"), .target = b.graph.host }) }));
@@ -185,6 +214,7 @@ pub fn windowsCompile(b: *std.Build) *std.Build.Step {
     options.addOption([]const u8, "version", @import("../../build.zig.zon").version);
     options.addOption(bool, "is_release", false);
     options.addOption(bool, "slide_test_hooks", false);
+    options.addOption(bool, "myelin", @import("myelin_opt.zig").isEnabled());
     options.addOption(u64, "mem_governor_budget", @import("mem_governor_host.zig").configuredBudget(b));
     const exe = cudaProduct(b, target, .ReleaseSafe, null, null, options, "120", null);
     const step = b.step("compile-native-cuda-windows", "Type-check the sm_120 Windows CUDA product (x86_64-windows-gnu), with empty kernel images");

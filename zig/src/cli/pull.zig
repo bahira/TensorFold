@@ -6,7 +6,15 @@ const Auth = @import("pull_auth.zig").Auth;
 const ranged = @import("pull_parts.zig");
 pub const Progress = @import("pull_progress.zig").Status;
 const single = @import("pull_file.zig");
+const tree = @import("pull_tree.zig");
 const Entry = single.Entry;
+pub const max_tree_pages = tree.max_tree_pages;
+pub const RangeProbe = tree.RangeProbe;
+pub const QuantSizing = tree.QuantSizing;
+pub const parseNextLinkValue = tree.parseNextLinkValue;
+pub const probeRange = tree.probeRange;
+pub const isAuxiliaryGguf = tree.isAuxiliaryGguf;
+pub const ggufQuantSizing = tree.ggufQuantSizing;
 const blobName = single.blobName;
 const downloadRetrying = single.downloadRetrying;
 const linkIntoSnapshot = single.linkIntoSnapshot;
@@ -88,6 +96,10 @@ fn runWithProgress(a: Allocator, io: std.Io, out: *std.Io.Writer, err_out: *std.
     const sha = resolveRevision(a, &client, out, auth, repo, revision) catch |e| switch (e) {
         error.HubStatus => return 1,
         error.HubDenied => return auth.refuse(err_out, repo),
+        error.HubRateLimited => {
+            try err_out.print("{s}@{s}: hub rate-limited the request (HTTP 429); retry shortly\n", .{ repo, revision });
+            return 1;
+        },
         error.BadRevision => {
             try err_out.print("{s}@{s}: not a revision Hugging Face names (a branch, tag or 40-hex commit)\n", .{ repo, revision });
             return 1;
@@ -107,12 +119,34 @@ fn runWithProgress(a: Allocator, io: std.Io, out: *std.Io.Writer, err_out: *std.
     const entries = listTree(a, &client, auth, repo, sha) catch |e| switch (e) {
         error.HubStatus, error.NoConfig => return 1,
         error.HubDenied => return auth.refuse(err_out, repo),
+        error.HubRateLimited => {
+            try err_out.print(
+                "{s}@{s}: hub rate-limited tree listing (HTTP 429); retry shortly\n",
+                .{ repo, revision },
+            );
+            return 1;
+        },
+        error.TreeTruncated => {
+            try err_out.print(
+                "{s}@{s}: file tree exceeded {d} pages and would be truncated; refusing\n",
+                .{ repo, revision, max_tree_pages },
+            );
+            return 1;
+        },
+        error.HubCrossOriginNext, error.HubCredentialRedirect => {
+            try err_out.print("{s}@{s}: the hub returned an unsafe cross-origin pagination link\n", .{ repo, sha });
+            return 1;
+        },
         error.HubTooLarge => {
             try err_out.print("{s}@{s}: file tree exceeds its decompressed byte cap\n", .{ repo, revision });
             return 1;
         },
         error.HubCredentialPath, error.HubUnsafePath => {
             try err_out.print("{s}@{s}: the hub returned an unsafe file path\n", .{ repo, sha });
+            return 1;
+        },
+        error.HubMissingDigest, error.HubMissingSize => {
+            try err_out.print("{s}@{s}: the hub file tree omitted a required file digest or size; refusing\n", .{ repo, sha });
             return 1;
         },
         else => {
@@ -157,6 +191,17 @@ fn runWithProgress(a: Allocator, io: std.Io, out: *std.Io.Writer, err_out: *std.
         return 1;
     }
 
+    const gguf_sizing = tree.ggufQuantSizing(entries, repo);
+    if (gguf_sizing.excluded_aux_files > 0 and gguf_sizing.base_gguf_files > 0) {
+        try out.print(
+            "  gguf quant sizing: {d:.2} MiB base ({d} file(s)), excluding {d} auxiliary file(s)\n",
+            .{
+                @as(f64, @floatFromInt(gguf_sizing.base_gguf_bytes)) / (1 << 20),
+                gguf_sizing.base_gguf_files,
+                gguf_sizing.excluded_aux_files,
+            },
+        );
+    }
     const repo_dir = try std.fs.path.join(a, &.{ root, try hub.repoDirName(a, repo) });
     const blobs_dir = try std.fs.path.join(a, &.{ repo_dir, "blobs" });
     const snapshot_dir = try std.fs.path.join(a, &.{ repo_dir, "snapshots", sha });
@@ -166,10 +211,18 @@ fn runWithProgress(a: Allocator, io: std.Io, out: *std.Io.Writer, err_out: *std.
     for ([_][]const u8{ blobs_dir, snapshot_dir, refs_dir }) |d| if (!try cacheFolder(a, io, err_out, auth, d, source)) return 1;
 
     var big: std.ArrayList(Big) = .empty;
+    var big_seen: std.StringHashMapUnmanaged(u64) = .empty;
+    defer big_seen.deinit(a);
+    var big_dups: std.ArrayList(struct { path: []const u8, blob: []const u8 }) = .empty;
+    defer big_dups.deinit(a);
     for (entries) |e| {
         const blob_name = blobName(a, e) catch |err| switch (err) {
             error.SnapshotPath => {
                 try err_out.print("  {s}: a hub path must stay inside the snapshot and not use a name TensorFold reserves; refusing\n", .{e.path});
+                return 1;
+            },
+            error.HubMissingDigest => {
+                try err_out.print("  {s}: the hub entry omitted a required file digest; refusing\n", .{e.path});
                 return 1;
             },
             else => return err,
@@ -188,8 +241,17 @@ fn runWithProgress(a: Allocator, io: std.Io, out: *std.Io.Writer, err_out: *std.
             try linkIntoSnapshot(a, io, snapshot_dir, e.path, blob_name);
             continue;
         }
-        const url = try std.fmt.allocPrint(a, "{s}/{s}/resolve/{s}/{s}", .{ auth.endpoint, repo, sha, e.path });
+        const url = try std.fmt.allocPrint(a, "{s}/{s}/resolve/{s}/{s}", .{ auth.endpoint, repo, sha, try single.encodeUrlPath(a, e.path) });
         if (e.sha256 != null and e.size >= sizes.threshold) {
+            if (big_seen.get(blob_name)) |prev_size| {
+                if (prev_size != e.size) {
+                    try failed(io, err_out, e.path, error.SizeMismatch);
+                    return 1;
+                }
+                try big_dups.append(a, .{ .path = e.path, .blob = blob_name });
+                continue;
+            }
+            try big_seen.put(a, blob_name, e.size);
             try big.append(a, .{ .entry = e, .blob = blob_name, .file = .{ .url = url, .path = try std.fmt.allocPrint(a, "{s}.ranges", .{blob_path}), .size = e.size } });
             continue;
         }
@@ -202,9 +264,20 @@ fn runWithProgress(a: Allocator, io: std.Io, out: *std.Io.Writer, err_out: *std.
     }
     const fetched = fetchBig(a, io, &client, auth, out, err_out, blobs_dir, snapshot_dir, big.items, sizes.piece, progress) catch |e| switch (e) {
         error.HubDenied => return auth.refuse(err_out, repo),
+        error.HubRateLimited => {
+            try err_out.print(
+                "{s}@{s}: hub rate-limited weight download (HTTP 429); retry shortly\n",
+                .{ repo, revision },
+            );
+            return 1;
+        },
         else => return e,
     };
     if (!fetched) return 1;
+    for (big_dups.items) |dup| {
+        try out.print("  {s}: cached\n", .{dup.path});
+        try linkIntoSnapshot(a, io, snapshot_dir, dup.path, dup.blob);
+    }
     try publishRefs(a, io, refs_dir, revision, sha);
     try out.print("stored {s}@{s} at {s}\n", .{ repo, sha, snapshot_dir });
     return 0;
@@ -240,7 +313,7 @@ pub fn admitConfig(a: Allocator, out: *std.Io.Writer, err_out: *std.Io.Writer, a
                 return false;
             }
         }
-        try err_out.print("{s}: no registered Zig family serves model_type {s}; the 0.6 line may: tensorfold@0.6\n", .{ repo, try safeModelType(a, model_type, auth) });
+        try @import("core").unserved.print(err_out, repo, try safeModelType(a, model_type, auth));
         return false;
     }
 
@@ -317,7 +390,7 @@ fn fetchBig(a: Allocator, io: std.Io, client: *std.http.Client, auth: Auth, out:
     ranged.fetch(a, io, files, piece, auth, progress) catch |err| switch (err) {
         error.RangeUnsupported => {
             for (big) |b| {
-                ranged.discard(a, io, b.file, piece); // the hub sent whole files: one stream each
+                ranged.discard(a, io, b.file, piece);
                 const got = downloadRetrying(a, io, client, auth, out, b.file.url, blobs_dir, b.entry) catch |e| {
                     if (e == error.HubDenied) return e;
                     try failed(io, err_out, b.entry.path, e);
@@ -327,7 +400,7 @@ fn fetchBig(a: Allocator, io: std.Io, client: *std.http.Client, auth: Auth, out:
             }
             return true;
         },
-        error.HubDenied => return err,
+        error.HubDenied, error.HubRateLimited => return err,
         else => {
             try err_out.writeAll("  the download failed: ");
             try route.explain(io, err_out, err);
@@ -339,7 +412,7 @@ fn fetchBig(a: Allocator, io: std.Io, client: *std.http.Client, auth: Auth, out:
         if (!try matches(a, io, b)) {
             ranged.discard(a, io, b.file, piece);
             ranged.fetch(a, io, &.{b.file}, piece, auth, progress) catch |err| {
-                if (err == error.HubDenied) return err;
+                if (err == error.HubDenied or err == error.HubRateLimited) return err;
                 try failed(io, err_out, b.entry.path, err);
                 return false;
             };
@@ -406,64 +479,12 @@ pub fn resolveRevision(a: Allocator, client: *std.http.Client, out: *std.Io.Writ
     return try a.dupe(u8, sha.string);
 }
 
-/// The revision's files: path, size and the sha256 the hub states for LFS objects.
+/// The revision's files across all RFC 8288 `Link: rel="next"` pages (capped at `max_tree_pages`).
 pub fn listTree(a: Allocator, client: *std.http.Client, auth: Auth, repo: []const u8, sha: []const u8) ![]Entry {
-    const url = try std.fmt.allocPrint(a, "{s}/api/models/{s}/tree/{s}?recursive=true", .{ auth.endpoint, repo, sha });
-    const body = try getJson(a, client, auth, url, tree_json_bytes);
-    var parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch return error.BadHubJson;
-    defer parsed.deinit();
-    if (parsed.value != .array) return error.BadHubJson;
-    var entries: std.ArrayList(Entry) = .empty;
-    var seen: std.StringHashMapUnmanaged([]const u8) = .empty;
-    defer {
-        var it = seen.keyIterator();
-        while (it.next()) |k| a.free(k.*);
-        seen.deinit(a);
-    }
-    for (parsed.value.array.items) |item| {
-        if (item != .object) continue;
-        const o = item.object;
-        const kind = o.get("type") orelse continue;
-        if (kind != .string or !std.mem.eql(u8, kind.string, "file")) continue;
-        const path_v = o.get("path") orelse continue;
-        if (path_v != .string) continue;
-        if (auth.reflects(path_v.string)) return error.HubCredentialPath;
-        if (!validEntryText(path_v.string)) return error.HubUnsafePath;
-        const folded = single.foldedPath(a, path_v.string) catch |err| switch (err) {
-            error.InvalidUtf8 => return error.HubUnsafePath,
-            else => return err,
-        };
-        if (seen.get(folded)) |prev| {
-            a.free(folded);
-            if (!std.mem.eql(u8, prev, path_v.string)) return error.HubUnsafePath;
-        } else {
-            errdefer a.free(folded);
-            try seen.put(a, folded, path_v.string);
-        }
-        const size_v = o.get("size");
-        const size: u64 = if (size_v != null and size_v.? == .integer and size_v.?.integer >= 0) @intCast(size_v.?.integer) else 0;
-        var sha256: ?[32]u8 = null;
-        if (o.get("lfs")) |lfs| {
-            if (lfs == .object) {
-                if (lfs.object.get("oid")) |oid| {
-                    if (oid == .string) sha256 = lfsDigest(oid.string);
-                }
-            }
-        }
-        var git_sha1: ?[20]u8 = null; // an LFS entry's own oid hashes its pointer file, not the bytes
-        if (sha256 == null) if (o.get("oid")) |oid| if (oid == .string) {
-            git_sha1 = parseHex(20, oid.string);
-        };
-        try entries.append(a, .{ .path = try a.dupe(u8, path_v.string), .size = size, .sha256 = sha256, .git_sha1 = git_sha1 });
-    }
-    if (entries.items.len == 0) return error.NoConfig;
-    return entries.items;
+    return tree.listTree(a, client, auth, repo, sha);
 }
 
-/// An LFS oid's sha256: the hub's tree sends bare hex, pointer files say "sha256:" first.
-fn lfsDigest(oid: []const u8) ?[32]u8 {
-    return parseHex(32, if (std.mem.startsWith(u8, oid, "sha256:")) oid[7..] else oid);
-}
+const lfsDigest = tree.lfsDigest;
 
 /// Parsed config.json model_type and whether it is a DFlash2 or refused LiLiCorr drafter.
 fn configKind(a: Allocator, bytes: []const u8) struct { model_type: []const u8, drafter: bool, lilicorr: bool = false, valid: bool = true } {
@@ -509,25 +530,9 @@ fn safeReason(a: Allocator, text: []const u8, auth: Auth) ![]const u8 {
     return if (auth.reflects(candidate)) credential.withheld else candidate;
 }
 
-/// Valid UTF-8 without terminal controls, for a path before it reaches a URL, log or local filename.
-fn validEntryText(path: []const u8) bool {
-    if (path.len == 0) return false;
-    const view = std.unicode.Utf8View.init(path) catch return false;
-    var it = view.iterator();
-    while (it.nextCodepoint()) |cp| if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) return false;
-    return true;
-}
-
-fn parseHex(comptime n: usize, text: []const u8) ?[n]u8 {
-    if (text.len != 2 * n) return null;
-    var out: [n]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, text) catch return null;
-    return out;
-}
-
 /// One small file fetched whole into memory.
 fn fetchOne(a: Allocator, client: *std.http.Client, auth: Auth, repo: []const u8, sha: []const u8, path: []const u8) ![]u8 {
-    return getJson(a, client, auth, try std.fmt.allocPrint(a, "{s}/{s}/resolve/{s}/{s}", .{ auth.endpoint, repo, sha, path }), config_json_bytes);
+    return getJson(a, client, auth, try std.fmt.allocPrint(a, "{s}/{s}/resolve/{s}/{s}", .{ auth.endpoint, repo, sha, try single.encodeUrlPath(a, path) }), config_json_bytes);
 }
 
 /// One bounded hub answer, with its decompressed bytes capped independently of the transfer encoding.
@@ -537,6 +542,7 @@ fn getJson(a: Allocator, client: *std.http.Client, auth: Auth, url: []const u8, 
     var redirect_buf: [8 << 10]u8 = undefined;
     var response = auth.send(client, &req, .GET, uri, .{}, &redirect_buf) catch |e| return if (e == error.HubDenied) e else error.HubUnreachable;
     defer req.deinit();
+    if (response.head.status == .too_many_requests) return error.HubRateLimited;
     if (response.head.status != .ok) return error.HubStatus;
     const window: []u8 = if (response.head.content_encoding == .identity) &.{} else try a.alloc(u8, std.compress.flate.max_window_len);
     var transfer: [64]u8 = undefined;
@@ -545,17 +551,7 @@ fn getJson(a: Allocator, client: *std.http.Client, auth: Auth, url: []const u8, 
     return readCapped(a, reader, limit);
 }
 
-fn readCapped(a: Allocator, reader: anytype, limit: usize) ![]u8 {
-    var body: std.ArrayList(u8) = .empty;
-    errdefer body.deinit(a);
-    var chunk: [16 << 10]u8 = undefined;
-    while (true) {
-        const n = reader.readSliceShort(&chunk) catch return error.HubUnreachable;
-        if (n == 0) return body.toOwnedSlice(a);
-        if (n > limit -| body.items.len) return error.HubTooLarge;
-        try body.appendSlice(a, chunk[0..n]);
-    }
-}
+const readCapped = single.readCapped;
 
 test "an LFS oid names its sha256 with or without the sha256: prefix" {
     const want: [32]u8 = @splat(0xa5);
@@ -597,4 +593,8 @@ test "security: Day-0 pull refusal reasons redact credentials and terminal contr
     try std.testing.expect(std.mem.indexOf(u8, clean, "fixture-day0-secret") == null);
     const ctrl = try safeReason(a, "bad\x1b[31mkey", auth);
     try std.testing.expectEqualStrings("[unprintable reason]", ctrl);
+}
+
+test {
+    _ = @import("pull_pagination_test.zig");
 }

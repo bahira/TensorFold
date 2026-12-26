@@ -121,6 +121,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             tiles: tk.TileKernels,
             /// qmmf's lane, BF16 projections from qmmf.prompt_rows rows on its 128-row tile.
             native_lane: cuda.qmmf.Lane,
+            /// Same-input BF16/FP4/FP8 grouped projections on native_lane's module.
+            native_group: ?cuda.qmmf_group.Group = null,
             /// MLX 8-bit group-32 kernels for native TFQ3 non-MoE projections.
             affine8_mod: cuda.Module,
             affine_prefill_mod: cuda.Module,
@@ -137,6 +139,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             tfq3_mma: ?cuda.tfq3.moe_mma.Kernels = null,
             /// TFQ5 routed experts (1.5..5.0 bpw Gaussian Trellis) when serving a TFQ5 checkpoint.
             tfq5: ?cuda.tfq5.Kernels = null,
+            /// GPTQ int4 routed experts when serving a GPTQ int4 checkpoint (cuda_int4_moe.zig).
+            int4: ?cuda.int4.Kernels = null,
             /// EXL3 routed experts (1..8 bpw trellis) when serving an EXL3 checkpoint.
             exl3: ?cuda.exl3_experts.Experts = null,
             /// TFQ5 routed experts grouped by expert for passes over cuda.tfq5_prompt.max_pair_rows rows.
@@ -147,9 +151,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             /// The DeltaNet kernels for the whole layer's heads and for a rank's half under the head split (gdnSet).
             gdn: Gdn,
             gdn_h8: Gdn,
-            /// TF_FLASHNEXT_KEEP_LATE (whole heads only): the front into a pending-row log.
+            gdn_prompt: ?cuda.Function = null,
+            /// TF_FLASHNEXT_KEEP_LATE (whole heads only): the front into a pending-row log and ReplaySSM chains.
             front_log: cuda.Function,
             chain_late: cuda.Function,
+            chain_late_2: cuda.Function,
             /// A shared pass's lanes in one launch a DeltaNet step (TF_FLASHNEXT_GDN_LANES).
             lanes_keep: cuda.Function,
             lanes_front: cuda.Function,
@@ -179,11 +185,14 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 k.tfq3 = null;
                 k.tfq3_mma = null;
                 k.tfq5 = null;
+                k.int4 = null;
                 k.exl3 = null;
                 k.pdl = try @import("cuda_pdl.zig").read(d);
                 k.tfq5_grouped = null;
                 k.expert_tile = null;
                 k.gdn_vsplit = null;
+                k.native_group = null;
+                k.gdn_prompt = null;
                 k.qmm = try cuda.Module.load(d, cuda.kernels.qmm);
                 errdefer k.qmm.unload();
                 k.experts = try cuda.Module.load(d, cuda.kernels.experts);
@@ -202,6 +211,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 k.native_lane = try cuda.qmmf.Lane.load(d, cap / 10); // the current device: its tiles
                 errdefer k.native_lane.unload();
                 k.native_lane.pdl = k.pdl;
+                k.native_group = try cuda.qmmf_group.Group.load(&k.native_lane);
                 const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
                 if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
                 const sms = try currentSmCount(d);
@@ -233,8 +243,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 k.select_cl = if (try d.currentCapability() >= 90) try k.batch.function("fn_qsa_select_cl") else null;
                 k.gdn = try Gdn.load(k.batch, "");
                 k.gdn_h8 = try Gdn.load(k.batch, "_h8");
+                k.gdn_prompt = try k.batch.function("fn_gdn_rows_prompt");
                 k.front_log = try k.batch.function("fn_gdn_front_log");
                 k.chain_late = try k.batch.function("fn_gdn_rows_late");
+                k.chain_late_2 = try k.batch.function("fn_gdn_rows_late_2");
                 k.lanes_keep = try k.batch.function("fn_gdn_lanes_keep");
                 k.lanes_front = try k.batch.function("fn_gdn_lanes_front");
                 k.lanes_chain = try k.batch.function("fn_gdn_lanes_chain");
@@ -299,6 +311,17 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 }
             }
 
+            /// The int4 routed experts' kernels, loaded for a GPTQ int4 checkpoint; one boot line says what they took.
+            pub fn loadInt4(k: *Kernels, d: *const cuda.Driver, world: usize) !void {
+                if (k.int4 != null) return;
+                var ik = try cuda.int4.Kernels.load(d);
+                errdefer ik.deinit();
+                std.log.info("flashnext: int4 routed experts: decode forms; tensor parallel: {s}", .{
+                    if (world == 1) "not in use" else "refused (--tp 1 only)",
+                });
+                k.int4 = ik;
+            }
+
             pub fn loadExl3(k: *Kernels, d: *const cuda.Driver) !void {
                 if (k.exl3 == null) {
                     k.exl3 = try cuda.exl3_experts.Experts.load(d);
@@ -306,6 +329,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             }
 
             pub fn deinit(k: *Kernels) void {
+                if (k.int4) |*t| t.deinit();
                 if (k.exl3) |*e| e.unload();
                 if (k.tfq5) |*t| t.unload();
                 if (k.tfq3) |*t| t.unload();
@@ -387,6 +411,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             try std.testing.expectEqual(@as(c_int, 73), sms);
             try std.testing.expectEqual(@as(cuda.abi.Device, 7), caps_attribute_device.?);
             try std.testing.expectEqual(@as(usize, 0), caps_ordinal_zero_queries);
+        }
+
+        test {
+            _ = @import("cuda_int4_experts.zig").NS(S);
         }
     };
 }

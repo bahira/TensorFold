@@ -34,6 +34,10 @@ pub fn restore(h: anytype, job: anytype) error{Busy}!void {
 
 /// Restore before any queued work that reads weights, including scoring and folded-memory compilation.
 pub fn restoreWork(h: anytype) error{Busy}!void {
+    if (comptime @hasField(@TypeOf(h.*), "idle_reclaim")) if (h.idle_reclaim) |*r| {
+        r.reset();
+        if (r.restore) |f| f(r.ctx) catch return error.Busy;
+    };
     if (h.weight_release) |r| r.restore(r.ctx) catch |err| {
         @import("std").log.warn("lane host: weight restoration refused admission ({s})", .{@errorName(err)});
         return error.Busy;
@@ -51,7 +55,7 @@ pub fn idleRows(h: anytype, activity: anytype) bool {
 pub fn idle(h: anytype) void {
     const release = h.weight_release orelse return;
     if (h.closing.load(.acquire)) return;
-    const work = h.queued.items.len != 0 or h.admitted.items.len != 0 or h.filling.items.len != 0 or h.cancels.items.len != 0 or h.core.activeCount() != 0;
+    const work = h.queued.items.len != 0 or h.admitted.items.len != 0 or h.filling.items.len != 0 or @import("lane_host_end.zig").hasPendingCancels(h) or h.core.activeCount() != 0;
     const extra = h.scores.asks.items.len != 0 or h.mem_ops.asks.items.len != 0 or h.lesson_open or h.lessons.items.len != 0;
     if (work or extra) return;
     release.idle(release.ctx);

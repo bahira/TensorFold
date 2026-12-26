@@ -1,5 +1,6 @@
 //! Minimal shader-free public core surface for the Qwen4 host fixtures.
 pub const safetensors = @import("src/core/safetensors.zig");
+pub const joint_schema = @import("src/core/joint_schema/joint_schema.zig");
 pub const checkpoint = @import("src/core/checkpoint.zig");
 pub const Checkpoint = checkpoint.Checkpoint;
 pub const checkpoint_host = checkpoint; // the DFlash2 drafter binding reads it under the engine module's name
@@ -9,6 +10,7 @@ pub const quant = @import("src/core/quant/quant.zig");
 pub const exl3_format = @import("src/core/exl3_format.zig");
 pub const exl3_load = @import("src/core/exl3_load.zig");
 pub const exl3_ngram = @import("src/core/exl3_ngram.zig");
+pub const json_typed = @import("src/core/json_typed.zig");
 pub const replay_glue = @import("src/families/flashnext/replay_glue_source.zig").text;
 pub const flashnext_replay = struct {
     pub const glue_source = replay_glue;
@@ -46,3 +48,4 @@ pub const dflash_checkpoint = @import("src/core/dflash_checkpoint.zig");
 pub const bf16_round = @import("bf16_round");
 pub const kv_pool = @import("src/core/kv_pool.zig"); // the opt-in paged KV runs claim from the real pool
 pub const draft_metadata = @import("src/core/draft_metadata.zig");
+pub const utq = @import("src/core/utq/utq.zig");

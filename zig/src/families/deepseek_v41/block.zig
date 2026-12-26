@@ -38,6 +38,7 @@ pub const Widths = struct {
 
 /// Run-time sizes fixed at load (scratch and pools), and the L2 prefetch settings.
 pub const Options = struct {
+    non_bos_guard: bool = false,
     /// how the checkpoint stores its projections (config.json): the emitter's projection bodies follow it
     format: @import("config.zig").Format = .exl3,
     /// true when backbone routed experts run on CUDA TFQ shards
@@ -94,10 +95,14 @@ pub const Options = struct {
     mhc_site_rows: i64 = 0,
     /// TF_DSV41_PF_TBO: CED encoder segments two at a time, the second a layer behind on the side stream (`branches`)
     pf_tbo: bool = false,
+    /// "s.ced.*"'s rows: CED replay's ring (ced.ring); TF_DSV41_PREFILL=cone: the decoder's cone (cone.rows)
+    stash_rows: i64 = @import("forward_types.zig").ring,
     /// TF_DSV41_STREAM_RB (0 off; 1 / 2 / 4): the long-context stream top-k as the row-blocked twin `_stream_rb<N>`
     stream_rb: i64 = 0,
     /// TF_DSV41_INDEX_BOUND: decode index scores and top-k as row-bounded twins that stop at each row's visible end
     index_bound: bool = false,
+    /// TF_DSV41_INDEX_TP_SHARD: shard streamed prefill index selection across TP ranks, then all-gather (world > 1)
+    index_tp_shard: bool = false,
     /// decode knob set (same bits): ATTN_SPLIT, ATTN_ROPE, MHC_TAIL, MHC_DEFER, RG_PRUNE, PRUNE_KIT, MOE_BF16, RMS_FOLD
     r1: bool = false,
     /// TF_DSV41_ROUTER_GROUP_ROT: wide grouping and expert input rotation in one launch (default off).
@@ -128,7 +133,11 @@ pub const Options = struct {
     batch_invariant: bool = false,
     /// Preserve solo m<=16 grouped release projections in 16-row-capped multi-slot rounds so solo and batch match.
     preserve_grouped_dense: bool = false,
-
+    ssd_experts: bool = false,
+    ssd_layers: ?[]const u32 = null,
+    pub fn hasSsdLayer(o: Options, L: u32) bool {
+        return o.ssd_experts and (o.ssd_layers == null or std.mem.indexOfScalar(u32, o.ssd_layers.?, L) != null);
+    }
     /// TF_DSV41_MHC_DEFER_AT(_ROWS): a program of `rows` rows issues its deferred launches at the next exchange.
     pub fn holdsDeferred(o: Options, rows: i64) bool {
         return o.mhc_defer_hold and (o.mhc_defer_hold_rows == 0 or rows <= o.mhc_defer_hold_rows);

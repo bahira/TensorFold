@@ -433,6 +433,16 @@ count routed to them; their control drops the rows body's TwoSum error term and 
 of `tf_exl3_swiglu` (w1 mul1 2.5 and w3 mcg 2 bits; w1 3inst 6 and w3 mul1 1.5 bits with biases) must equal the bytes
 of w1 and w3 through `tf_exl3_matmul_hoisted` then `tf_dsv41_f_swiglu`, y then its act_quant round trip, at the shared
 expert's 1, 2, 4 and 16 rows; their control drops the up clamp.
+The opt-in `TF_DSV41_EXL3_EXACT` lane (`deepseek_v41/exl3_exact_units.metal` and `exl3_exact_walk.metal`, M5 tensor
+units) has two launch registrations, mcg 6 bits to bf16 and 8 bits to fp32: one launch is `tf_dsv41_x3x_prep`, the
+`tf_dsv41_x3x_{12,16}_{1..4}` kernel of its row count and `tf_dsv41_x3x_redo`, and its bytes must equal
+`tf_exl3_matmul_row_walk`'s at 16 slices, each row launched alone, at the eight dense decode shapes over 1 to 16 rows
+(every digit tile count) and the row, N and K edges. Gate 4's stress inputs are past the int8 digits' range, so they
+take the lane's fallback, as such inputs do in service; the certified sums are integer sums with no fp16 or fp32
+accumulator. `tf_dsv41_x3x_colnorm` has two registrations that check each column's norm against the host decoder's
+weights in float64. Five controls go red: the certificate off (non-finite: a NaN or Inf row keeps its int8 sums), and
+at shapes the digits of x in base 512, the int8 sums 2^-13 too large, every sum redone by a fold without its low
+part, and norms 0.2% short.
 The decode gate/up and down for an expert's slot of 2 to 16 rows (`tf_dsv41_xp_upc_rows`, `tf_dsv41_xp_down_rows`)
 decode its weights once for every row of a pass, each row in the one-row kernel's order: both run with every row on
 the same six experts as well, and a probe holds a launch's act, out and combine output bit-equal to each row launched
@@ -546,6 +556,12 @@ replaying them, written back or not, and `tf_q35k_apply_pend`, bit-equal to `tf_
 CUDA also checks Dory's paged caches (`window_pages.cu`): `tf_wrows_put` places rows in a shuffled arena bit for bit, and the
 head dim 256 decode and prompt kernels read them through a page table, each output within float64's range (two controls:
 swapped stream tables, a stale page id).
+CUDA also checks Gemma 4 31B's V-only global pages (`window_vonly.cu`, `TF_GEMMA4_V_ONLY`), each a replacement
+bit-equal to the K+V path, NaN, infinities, signed zeros and subnormals included: `tf_vonly_keys` makes keys from values
+equal to the keys `tf_qk_rows_round` wrote and `tf_wrows_put` placed (pages of 256 and 37, positions to 262,163), and
+the V-only decode `tf_wrows_part_512_pg_vo` + `tf_wrows_merge_512_pg_vo` equals `tf_wrows_part_512_pg` +
+`tf_wrows_merge_512_pg` over K+V pages, its float64 replay included; `tf_wrows_put_v` places V as `tf_wrows_put` does
+(three controls: one bit of one made key flipped, keys without the bf16 rounding of w * V, keys from another k norm).
 CUDA also checks Dory's attention inputs (`qk_l2.cuh`): RoPE first, each head's L2 norm, q times its scale vector, v as is, at
 head dim 256 and positions past 199,800 (two controls, each dropping one rounding point).
 CUDA also checks Dory's activation rows (`act_l2.cuh`): the scaled sigmoid output gate over all heads and the scaled SwiGLU,
@@ -1319,6 +1335,16 @@ float64 reference (`contract_vit_full.zig`, the MOSS-Image test's type at any he
 norms and rotates q and k in place in the rows it reads, bit-equal to `glm_vis_qkv` at segments of one row (one
 control: the rotation before a head's bf16 rounding).
 
+On sm_121 with 48 SMs, `ernie5_5-qmmf` checks three FP8G 128x128 bulk-copy kernels.
+The plain bf16 and fused bf16/fp32 outputs must match the 64x64 lane byte for byte
+with the same K slices, including a pinned single slice and a padded 576-column tail.
+Each stage copies two 64-column weight slabs and loads their fp32 scales separately.
+Barrier storage follows the three stages and any shared slice totals. One control
+multiplies the fused bf16 result by 1.5. Only ERNIE split prompts at 1,024 or 2,048
+rows can select these entries. The shape filter in `ernie5_5/qmmf_bulk.zig` also
+checks the input stride, output type and effective slice count.
+
+
 CUDA also checks ERNIE 5.5's MultiMax (`ernie5_5/head.cu`, `tf_ernie55_multimax`), which rewrites the head's fp32
 logits in place as x + t0 relu(r0 - x) + t1 relu(x - r1) + t2 relu(r2 - x)^2 + t3 relu(x - r3)^2, each step rounded
 once in the vendor's order with nothing fused. Each output must be the host's replay of those fp32 steps
@@ -1341,7 +1367,7 @@ with the count of entries a row. The lists must be the host's (`ernie5_5/window.
 entries, rows told a negative count or one past k included, are rows below seq that ascend to seq - 1 with its picks
 below the window, from a decode row at the first position and deep in context, across seq = 128 and seq = k + 128,
 to prompt chunks and the 1M context's last rows (`ernie5_5-index`; three controls: every row taking all k picks, the
-window's oldest position dropped, and the page table ignored). The lists on a pool's pages and ERNIE 5.5's DSpark tap and pick have [their own page](kernel-contract-ernie5_5.md).
+window's oldest position dropped, and the page table ignored). The lists on a pool's pages, ERNIE 5.5's DSpark tap and pick, and its TFQ v6 A8 experts' X-ahead prepasses have [their own page](kernel-contract-ernie5_5.md).
 
 CUDA also checks ERNIE 5.5's HCA key lists (`ernie5_5/index.cu`, `tf_ernie55_hca_lists`): a call's rows at their
 positions, each its window's rows from max(0, p - 127) on the store's ring of window keys, then the compressed rows of
@@ -1562,6 +1588,46 @@ FP16 and BF16 simulations must fail in each of the three accumulator orders. Poo
 reduction separately from the physical grid width, so the small stress grid remains a valid launch.
 NaN and both infinity signs have explicit class controls. These registrations still require the device gates.
 
+## Qwen4 routed FP8 prompt tiles
+
+[Gate 5 records](../zig/src/core/contract/q4wide_records.zig) for the `q4wide_fp8` image use the
+`Fp8Experts.run` launch and the kernels' 128-thread bound. Both launches have cluster width 1.
+
+| Symbol | Threads per block | Dynamic shared bytes | sm_121 registers per thread | sm_121 static shared bytes |
+| --- | ---: | ---: | ---: | ---: |
+| `tf_q4wide_up` | 128 | 0 | 182 | 32,768 |
+| `tf_q4wide_down` | 128 | 0 | 182 | 32,768 |
+
+The [sm_121 measurements](receipts/cuda-gate5-sm121/README.md) are provisional pending compiler and
+image verification. The other four release SMs and later compiler sets still need measurements.
+
+## Qwen4 CUDA dense prompt projection
+
+`tf_q4wide_dense` replaces `tf_qwen4_projection` in the CUDA contract. Gate 3 compares every BF16 output byte
+with the scalar projection on the same buffers, slicing the baseline into views of at most 128 rows.
+The dense grid covers 128 rows by 32 columns per block. The checks include both sides of the 32-row and
+8-column specializations, tile edges, a 129-by-35 double tail, 512-by-32 outputs at K=2048, and separate
+row, column and K probes reaching 8192. Contiguous and padded destinations exercise the output stride.
+The runner checks the padding before packing rows for comparison.
+
+The 22 cases use BF16 activations. BF16, FP16 and scaled E4M3 weights allow single-element K tails.
+NVFP4 uses one E4M3 scale per 16 weights and a global scale, with K a multiple of 16. These four layouts
+accumulate in groups of 64. MLX4 and MLX8 use whole groups of 32, 64 or 128 with BF16, FP16 or FP32
+scales and biases. Each lane accumulates FP32 FMAs in increasing K order before the lane-zero XOR tree
+(16, 8, 4, 2, 1). Group totals add in order before a single round to nearest even BF16.
+The shared fixtures check nonfinite classes against FP64, five guarded repeats and FP32 accumulation.
+Three shape controls omit the last row, swap two BF16 inputs across lanes, or split MLX4 groups of 128
+into pairs of 64 with duplicated metadata. The latter two turn an exact zero into one on the cancellation row.
+
+Gate 5 records the nvcc 13.0.88 sm_121 compile for `q4wide_dense` (fatbin SHA-256
+`260d4ccee5a6a02de0754a12444aadc857c39bac1ef2c14c52fbaea44839959e`).
+The launch and bound are 256 threads, with 255 registers per thread, 49,152 B static shared memory
+(two 24,576 B panels) and zero dynamic shared memory. The raw `cuobjdump` count of 50,176 B includes
+the block's reserved 1,024 B, which [the cubin reader](../zig/src/core/contract/cubin.zig) subtracts.
+`ptxas` reports an 8 B stack frame, 4 B of spill stores and 4 B of spill loads. The disassembly has one
+`STL` and one `LDL` at the same stack offset even though `cuobjdump` reports `LOCAL:0`.
+Other SMs, independent later compiler records and device gates remain pending.
+
 ## Qwen4 draft tap gather
 
 Qwen4's draft-only `tf_q4d2_gather_taps` copies raw BF16 words from tap planes into position-major draft rows.
@@ -1627,3 +1693,50 @@ the row form only when `Route.groups_row` opts in up to 8 rows with whole-warp g
 `tf-cuda-test` checks it in the moe contract at 512 experts, 4 of 8 groups kept, at 1 and 8 rows against
 `tf_moe_topk_sigmoid_score_groups` byte for byte (16 and 300 rows take the warp form), with its own planted control
 that keeps the highest of equal groups.
+
+TFQ's routed experts for a window: `tf_tfq6_moe_gu_half` and `tf_tfq6_moe_gu_finish` run a narrow layer's gate and
+up in their own blocks, and `tf_tfq6_moe_gu_group` and `tf_tfq6_moe_down_group` let a window's rows that pick one expert
+share its decode. Every row must equal its own one-row launch byte for byte: `tf-cuda-test tfq6-expert-rows` runs
+windows of 1 to 32 picks on a narrow and a wide layer, five times each, with NaN and infinities in the input, and a
+control that reads the next row's picks, red. For several streams, `tf_tfq6_moe_plan` lists the same groups for up to
+512 slots (64 rows of 8 picks) and `tf_tfq6_moe_gu_plan` and `tf_tfq6_moe_down_plan` run them; the same test runs
+planned windows of 1 to 100 rows and 8 to 512 slots against the one-row launches, with a control that reads the next
+row's picks and a refusal past 512 slots. `tfq6_moe_rows_records.zig` holds nvcc 13.0's usage on all five SMs; nvcc
+13.3 compiles the same registers and shared bytes.
+
+Inkling 2 Mini's Metal DFlash 2 selector adds `tf_ink2_df2_walk_sample` (`zig/kernels/metal/inkling2/dflash2_sample.metal`,
+registered in `inkling2_dflash2_metal_records.zig` with 256 threads and 528 bytes of threadgroup memory, tested by
+`metal_inkling2_dflash2*.zig`) for keyed-Gumbel coupled sampled walks matching `lanes.gpu_full`'s SplitMix64 uniform,
+with planted controls for dropping Gumbel noise (`walk_sample`) and unguarded invalid predecessors (`walk_sample_nonfinite`).
+
+## GLM-5.4 looped-layer MLA
+
+GLM-5.4 (`glm_loop`) runs its 28 loop layers twice. `cuda_loop_plan.zig` maps each of the release's 106 runs to
+its stored layer and to that layer's full key bank. Each later pass also gets a ring of its own newest keys. A
+later pass reads the top-k picks of its first pass and runs no indexer. Every other run reads the newest indexer
+at or before it. `check` refuses a plan that breaks any of these rules, and six planted routing faults must fail it.
+
+`glm_loop_mla` runs one warp per (row, head, split) with 128-thread blocks of four heads. No block reads another
+row, so a row's bytes are the same alone or in any batch. Bank A takes the row's own top-k count in whole
+128-key units over 16 splits, cut as the Metal family cuts them. On a later pass, split 16 holds the newest 128
+keys of the pass's ring. Every operation is an IEEE add, multiply, FMA or division (`--fmad=false`). Each lane
+accumulates latent columns `lane + 32 i` and roped columns `lane`, `lane + 32` in that order, then the XOR
+butterfly (16, 8, 4, 2, 1) gives the score. `tf_exp` comes from `common/glue_math.cuh`. The softmax weights
+stay FP32. The merge takes the largest live maximum and one factor per split, accumulates FP32 FMAs in split
+order, and rounds once to BF16 as the latent's format. A ring holds the window plus a launch's rows, so a prompt
+chunk stores every row before attending without lapping a key one of its rows still reads.
+
+`test-glm-loop-cuda-mla-host` runs the kernel source itself on the host, with its warps as coroutines and its
+shuffles as the same butterfly. Its bytes equal `cuda_loop_mla.zig`'s lane model on cycle 0 and on a later
+pass, and a batch equals each row launched alone (M=1). A later pass's 16-row prompt chunk equals its rows
+decoded one by one, both while the window fills and across the ring's wrap. Over 2^20 arguments, `tf_exp` gives
+the model's bits. The two control kernels (keys visited backwards, each weight rounded through BF16) differ from
+the served bytes and equal the model's faults of the same kind. Three more faults must also fail:
+- splits cut from the batch's largest count, which breaks batch equality;
+- a later pass run without its window;
+- a stale pick bank.
+
+A ring without room for the chunk breaks prompt-decode equality, and the shape check refuses it.
+
+`tf-cuda-test glm-loop-mla` repeats these comparisons on the device with 64 heads. Gate registration, the
+records and every device run remain pending; nothing serves `glm_loop` on CUDA yet.

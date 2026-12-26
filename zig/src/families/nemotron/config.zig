@@ -79,6 +79,7 @@ pub const Config = struct {
     rank: usize = 0, // this process's tensor-parallel rank of `world`: set at load, never by config.json
     world: usize = 1,
     ck: bool = false, // --precision checkpoint: e4m3 rows into the FP8 layers, NVFP4 rows into the experts
+    shared_bf16: bool = false, // ModelOpt: shared experts stored bf16, routed ones NVFP4 (cuda_shared_bf16.stored)
     wide_rounds: bool = false, // TF_NEMOTRON_WIDE_ROUNDS where cuda_wide.allowed: shared rounds of 16 streams, 32 rows
     widths: [max_layers][4]Width = @splat(@splat(.{})), // each layer's matrices (members(kind) order) at their widths
     embed_width: Width = .{},
@@ -200,7 +201,7 @@ pub const Config = struct {
     pub fn readWith(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, allow: Allow) !Config {
         const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
         defer gpa.free(path);
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 25)); // ModelOpt names each module
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20)); // Per-module names.
         defer gpa.free(text);
         var why: Why = .{};
         return parseWith(gpa, text, &why, allow) catch |e| {

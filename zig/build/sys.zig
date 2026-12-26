@@ -46,6 +46,7 @@ const Walk = struct {
                 m.addImport("flashnext_memory", w.memory(target));
             const needs_cli_opts = ends(path, "cli/cli.zig") or ends(path, "cli/cli_dispatch_test.zig") or
                 ends(path, "cli/cli_wiring_ux_test.zig") or ends(path, "cli/tests.zig") or ends(path, "cli/update_cmd.zig") or
+                ends(path, "cli/bench.zig") or ends(path, "cli/bench_test.zig") or
                 ends(path, "src/main.zig");
             if (needs_cli_opts and !m.import_table.contains("cli_build_options"))
                 m.addOptions("cli_build_options", w.cliOptions());
@@ -62,6 +63,7 @@ const Walk = struct {
         if (w.cli_opts) |o| return o;
         const o = w.b.addOptions();
         o.addOption([]const u8, "version", @import("../../build.zig.zon").version);
+        o.addOption(bool, "myelin", @import("myelin_opt.zig").isEnabled());
         w.cli_opts = o;
         return o;
     }

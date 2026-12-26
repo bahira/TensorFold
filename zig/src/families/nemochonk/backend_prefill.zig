@@ -2,6 +2,7 @@
 const std = @import("std");
 const mtl = @import("metal");
 const lanes = @import("lanes");
+const be = lanes.backend;
 const State = @import("state.zig").State;
 const round = @import("round.zig");
 const forward = @import("forward.zig");
@@ -9,6 +10,7 @@ const layer = @import("layer.zig");
 const kernels = @import("kernels.zig");
 const backend = @import("backend.zig");
 const vision = @import("vision.zig");
+const draw32 = @import("draw32.zig");
 
 const Metal = backend.Metal;
 const Slot = backend.Slot;
@@ -26,8 +28,14 @@ pub fn step(ptr: *anyopaque, s: *lanes.Stream, max_rows: u32) !bool {
         s.keepInterruptedPrefill(pos);
         return error.Cancelled;
     }
+    if (s.yields()) {
+        s.keepInterruptedPrefill(pos);
+        return error.Yielded;
+    }
     if (pos == s.prompt_len) return true;
-    const chunk_cap = backend.prefillRows(&m.graph.c);
+    const base_cap = backend.prefillRowsEx(&m.graph.c, m.graph.model.has_exl3);
+    // Keep EXL3 background warm-turn passes <=256 rows so arriving foreground requests yield quickly.
+    const chunk_cap = if (m.graph.model.has_exl3 and s.yield_check != null) @min(base_cap, @as(u32, 256)) else base_cap;
     var end = @min(s.prompt_len, pos + @min(chunk_cap, if (max_rows == 0) chunk_cap else max_rows));
     for (s.chunks) |cut| if (cut > pos) {
         end = @min(end, cut);
@@ -154,6 +162,59 @@ pub fn cancelPrefill(ptr: *anyopaque, s: *lanes.Stream) !void {
     s.keepInterruptedPrefill(m.state.streams[slot].pos);
 }
 
+pub fn first(ptr: *anyopaque, s: *lanes.Stream, pos: u64) !u64 {
+    return firstMasked(ptr, s, pos, &.{});
+}
+
+pub fn firstMasked(ptr: *anyopaque, s: *lanes.Stream, pos: u64, mask: []const u32) !u64 {
+    const m = Metal.fromPtr(ptr);
+    const slot = try m.find(s);
+    if (pos != m.state.streams[slot].pos) return error.NemochonkPosition;
+    const is_greedy = draw32.isGreedy(s.sampling);
+    if (is_greedy and mask.len == 0) return m.answer(m.slots[slot].last_argmax);
+    if (is_greedy or pos <= std.math.maxInt(u32)) {
+        try m.finishPendingDraft();
+        try m.flushPendingCommit();
+        const tok = draw32.drawSlotLast(m.queue, m.k, &m.scratch, m.last, slot, s.sampling, pos, mask, m.graph.c.vocab) catch |err| {
+            if (err == error.NemochonkGpuFailed) m.healthy.store(false, .release);
+            return err;
+        };
+        return m.answer(tok);
+    }
+    return m.answer(try draw(m, s, m.logits(slot), m.slots[slot].last_argmax, pos, mask));
+}
+
+pub fn queueOne(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, pos: u64) !u64 {
+    const m = Metal.fromPtr(ptr);
+    const slot = try m.find(s);
+    if (pos != @as(u64, m.state.streams[slot].pos) + 1) return error.NemochonkPosition;
+    const token = switch (feed) {
+        .value => |id| id,
+        .handle => |h| try m.readHandle(h),
+    };
+    const prev_pos = m.state.streams[slot].pos;
+    const is_greedy = draw32.isGreedy(s.sampling);
+    const gpu_gumbel = !is_greedy and m.graph.model.head.lm_head.lbf11 != null and draw32.canFusedGumbel(s.sampling.?);
+    const argmax_only = is_greedy or gpu_gumbel;
+    const gpu_full = !argmax_only and pos <= std.math.maxInt(u32);
+    const sa = if (gpu_gumbel) draw32.fusedGumbelArgs(s.sampling.?, &.{pos}) else kernels.Lbf11SampleArgs{};
+    const plan: ?draw32.Plan = if (gpu_full) draw32.Plan.initOne(s.sampling, pos, &.{}, m.graph.c.vocab, &.{}) else null;
+    try m.runTargetDraw(&.{.{ .slot = slot, .rows = 1, .commit = true }}, &.{token}, 1, argmax_only, sa, if (plan) |*p| p else null);
+    if (m.taps) |*ts| ts.recordOne(slot, prev_pos);
+    if (m.use_mtp) {
+        const H: usize = m.graph.c.hidden;
+        @memcpy(m.hLastBytes(slot), m.scratch.h_final.slice(u8, H * 2));
+    }
+    m.state.advance(slot, 1, true, 1);
+    if (argmax_only or gpu_full) {
+        const picked = m.scratch.tokens.slice(u32, 1)[0];
+        m.slots[slot].last_argmax = picked;
+        return m.answer(picked);
+    }
+    m.storeLast(slot, 0);
+    return m.answer(try draw(m, s, m.logits(slot), m.slots[slot].last_argmax, pos, &.{}));
+}
+
 pub fn draw(m: *Metal, s: *lanes.Stream, logits_f32: []const f32, gpu_argmax: ?u32, pos: u64, mask: []const u32) !u32 {
     const is_greedy = (s.sampling == null or s.sampling.?.temperature <= 0);
     if (is_greedy and mask.len == 0) {
@@ -245,21 +306,96 @@ pub fn resetSlot(slot: *Slot, stream: ?*lanes.Stream) void {
     slot.* = .{ .stream = stream, .vis = vis };
 }
 
-pub fn keep(ptr: *anyopaque, windows: []const lanes.backend.Window, paths: []const []const u32) !void {
+/// O(0) Speculative Tree Commit: copies winning GDP leaf state + winning DSA path KV/ix.
+pub fn isTreeParents(parents: []const i32) bool {
+    for (parents, 0..) |p, i| if (p != @as(i32, @intCast(i)) - 1) return true;
+    return false;
+}
+
+pub fn findTreeWindow(windows: []const be.Window) !?usize {
+    var tree_idx: ?usize = null;
+    for (windows, 0..) |w, i| if (w.parents) |parents| {
+        if (parents.len != w.rows()) return error.NemochonkWindow;
+        if (isTreeParents(parents)) {
+            if (tree_idx != null) return error.NemochonkTreeUnsupported;
+            tree_idx = i;
+        }
+    };
+    return tree_idx;
+}
+
+pub fn read(ptr: *anyopaque, handle: u64) !u32 {
+    return Metal.fromPtr(ptr).readHandle(handle);
+}
+
+pub fn keepTree(m: *Metal, slot: u32, path: []const u32) !void {
+    const rec = &m.slots[slot];
+    if (path.len == 0 or path.len > rec.verified) return error.NemochonkWindow;
+    try m.flushPendingCommit();
+    const n_accept: u32 = @intCast(path.len);
+    const accepted_node: i32 = @intCast(path[path.len - 1]);
+    @memcpy(m.scratch.tree_accept_ids.slice(u32, n_accept), path);
+    m.pending_commit = .{ .slot = slot, .prefix_len = rec.start, .accepted_node = accepted_node, .n_accept = n_accept };
+    m.state.streams[slot].pos = rec.start + n_accept;
+    m.state.streams[slot].kept = 0;
+    rec.verified = 0;
+    rec.tree_verified = false;
+}
+
+pub fn keep(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) !void {
     const m = Metal.fromPtr(ptr);
     if (windows.len != paths.len) return error.NemochonkWindow;
-    if (windows.len == 1) {
-        const slot = try m.find(windows[0].stream);
-        if (m.slots[slot].tree_verified) return @import("backend_tree.zig").keepTree(m, slot, paths[0]);
-    }
     for (windows, paths) |w, path| {
         const slot = try m.find(w.stream);
         if (path.len == 0 or path.len > w.rows() or m.slots[slot].verified != w.rows()) return error.NemochonkWindow;
-        for (path, 0..) |p, i| if (p != i) return error.NemochonkTreeUnsupported;
+        if (!m.slots[slot].tree_verified) for (path, 0..) |p, i| if (p != i) return error.NemochonkTreeUnsupported;
     }
     for (windows, paths) |w, path| {
         const slot = try m.find(w.stream);
-        windowPosition(&m.state, slot, m.slots[slot], @intCast(path.len));
-        m.slots[slot].verified = 0;
+        if (m.slots[slot].tree_verified) {
+            try keepTree(m, slot, path);
+        } else {
+            windowPosition(&m.state, slot, m.slots[slot], @intCast(path.len));
+            m.slots[slot].verified = 0;
+        }
+    }
+}
+
+pub fn held(ptr: *anyopaque, s: *lanes.Stream, out: []u32) !void {
+    const m = Metal.fromPtr(ptr);
+    try m.finishPendingDraft();
+    const slot = try m.find(s);
+    if (out.len > m.slots[slot].held_count) return error.TooFewDrafts;
+    @memcpy(out, m.slots[slot].held[0..out.len]);
+}
+
+pub fn release(ptr: *anyopaque, s: *lanes.Stream) void {
+    const m = Metal.fromPtr(ptr);
+    defer if (m.on_release) |cb| cb.func(cb.ctx, s);
+    m.finishPendingDraft() catch {};
+    m.flushPendingCommit() catch {};
+    const slot = m.find(s) catch return;
+    if (m.taps) |*ts| ts.clearSlot(slot);
+    m.state.reset(slot);
+    resetSlot(&m.slots[slot], null);
+}
+
+test "Metal.facts enables root_copies and validates lanes.Config for MTP and non-MTP modes" {
+    const t = std.testing;
+    var g: @import("graph.zig").Graph = undefined;
+    g.c = .{};
+    var slots: [2]Slot = @splat(.{});
+    for ([_]bool{ true, false }) |use_mtp| {
+        var m: Metal = undefined;
+        m.graph = &g;
+        m.slots = &slots;
+        m.use_mtp = use_mtp;
+        const f = m.facts();
+        try t.expect(f.copy_drafts and f.root_copies);
+        try t.expectEqual(use_mtp, f.mtp);
+        var cfg = try lanes.Config.init(t.allocator, f, backend.window, if (use_mtp) backend.window - 1 else 0);
+        defer cfg.deinit(t.allocator);
+        try t.expect(cfg.root_copies);
+        try cfg.checkSharedPrices();
     }
 }

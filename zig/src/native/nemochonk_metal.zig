@@ -50,6 +50,9 @@ const Host = struct {
     clock: lanes.backend.WallClock = undefined,
     core: ?lanes.Engine = null,
     host: ?api.LaneHost = null,
+    warm_scratch: ?mtl.Buffer = null,
+    warm_sets: [2]mtl.ResidencySet = undefined,
+    warm: ?mtl.keepalive.Target = null,
     started: bool = false,
     vis_markers: [3]u32 = .{ 10, 12, 13 },
     vis_max_size: u32 = 1540,
@@ -151,6 +154,14 @@ const Host = struct {
     fn close(ptr: *anyopaque) void {
         const h: *Host = @ptrCast(@alignCast(ptr));
         if (h.started) h.host.?.stop();
+        if (h.warm) |*warm| warm.drain() catch {};
+        if (h.warm_scratch) |b| {
+            if (h.metal) |m| if (m.resident) |set| {
+                set.remove(b);
+                set.commit();
+            };
+            b.deinit();
+        }
         if (h.cache) |*store| store.deinit();
         if (h.core) |*core| core.deinit();
         if (h.config) |*config| config.deinit(h.a);
@@ -282,10 +293,12 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     const vis_tokens: u32 = if (load_vis) o.vision.?.image_tokens else 0;
 
     const env = @import("sys").environment;
+    const compact_experts = try env.read(bool, "TF_NEMOCHONK_MOE_COMPACT", false);
     const drafter_dir: ?[]const u8 = if (o.drafts) o.drafter else null;
     const use_dflash2 = drafter_dir != null;
     const use_shortlist = use_dflash2 and (env.read(bool, "TF_NEMOCHONK_DFLASH2_SHORTLIST", true) catch true);
     const prefer_lbf11_nax = env.read(bool, "TF_NEMOCHONK_DFLASH2_LBF11_NAX", true) catch true;
+    const use_tree = env.read(bool, "TF_NEMOCHONK_DFLASH2_TREE", true) catch true;
     const use_mtp = o.drafts and !use_dflash2 and (env.read(bool, "TF_NEMOCHONK_MTP", c.mtp != null) catch (c.mtp != null));
     const def_priv = defaultPrivateExperts();
     const private_experts = env.read(bool, "TF_NEMOCHONK_PRIVATE_EXPERTS", def_priv) catch def_priv;
@@ -304,12 +317,13 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         defer load_pool.pop();
         const load_q = try gpu.device.queue();
         defer load_q.deinit();
-        h.shards = try family.shards.Shards.openWith(gpa, io, gpu.device, o.dir, load_vis);
+        h.shards = try family.shards.Shards.openWith(gpa, io, gpu.device, o.dir, load_vis, private_experts);
         h.graph = try family.graph.Graph.load(gpa, io, o.dir, gpu.device, load_q, h.shards.?.source(), .{
             .load_mtp = use_mtp,
             .build_shortlist = use_shortlist,
             .load_vision = load_vis,
             .private_experts = private_experts,
+            .compact_experts = compact_experts,
             .lbf11_k = &gpu.k,
         });
         if (!h.graph.?.model.usesShards()) {
@@ -346,8 +360,10 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
             &gpu.k,
             &h.graph.?.model,
             ddir,
-            .{ .use_shortlist = use_shortlist, .prefer_lbf11_nax = prefer_lbf11_nax },
+            .{ .use_shortlist = use_shortlist, .prefer_lbf11_nax = prefer_lbf11_nax, .tree_mode = use_tree },
         );
+        const raw_def = h.dflash2.?.loaded.config.raw_wide_readout;
+        m.raw_tap_readout = env.read(bool, "TF_NEMOCHONK_DFLASH2_RAW_TAP", raw_def) catch raw_def;
         m.on_release = .{ .ctx = h.dflash2.?, .func = family.dflash2.Drafter.releaseStream };
         m.on_restore = .{ .ctx = h.dflash2.?, .func = family.dflash2.Drafter.restoreFromSnap };
         h.drafted = try lanes.drafted.Drafted.init(gpa, m.backend(), h.dflash2.?.drafter());
@@ -364,7 +380,12 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
     h.clock = .{ .io = io };
     h.core = lanes.Engine.init(gpa, &h.config.?, active_backend, h.clock.clock());
 
-    const policy = if (use_dflash2)
+    const has_exl3 = h.graph.?.model.has_exl3;
+    const policy = if (has_exl3)
+        "Mistral 5 native Metal (4.0/3.0 bpw EXL3 dense+pruned MoE, exact BF16 KV)"
+    else if (compact_experts)
+        "Mistral 5 native Metal (experimental compact experts; W2 arithmetic differs)"
+    else if (use_dflash2)
         "Mistral 5 native Metal (exact BF16/LBF11 dense+KV, native MXFP4 routed experts, DFlash2 drafter)"
     else if (use_mtp)
         "Mistral 5 native Metal (exact BF16 dense+KV, native MXFP4 routed experts, exact MTP)"
@@ -375,7 +396,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
         .name = "mistral_large5",
         .lanes = streams,
         .context_window = @intCast(capacity),
-        .prefill_step = family.backend.prefillRows(&c),
+        .prefill_step = family.backend.prefillRowsEx(&c, has_exl3),
         .structures = true,
         .thinking_budget = true,
         .reasoning = true,
@@ -417,7 +438,7 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
                 .drop = Host.snapDrop,
                 .charged = Host.snapCharge,
             } },
-            .{ .chunk = 2048, .min_prompt = 0, .warm = .on, .repeat_min = 1 },
+            .{ .chunk = family.backend.prefillRowsEx(&c, has_exl3), .min_prompt = 0, .warm = .on, .repeat_min = 1 },
             cache,
         );
         if (o.keep) |n| h.cache.?.most = @intCast(n);
@@ -427,6 +448,28 @@ fn inner(_: A, gpa: A, io: std.Io, o: api.Open, problem: *[]const u8) !api.Opene
             .minimum_state_bytes = Host.snapBytes(h, 1),
         };
     }
+
+    h.warm_scratch = gpu.device.buffer(64, mtl.ResourceOptions.shared) catch null;
+    var nsets: usize = 0;
+    if (m.resident) |r| {
+        if (h.warm_scratch) |b| {
+            r.add(b);
+            r.commit();
+        }
+        h.warm_sets[nsets] = r;
+        nsets += 1;
+    }
+    if (h.dflash2) |df| if (df.resident) |r| {
+        h.warm_sets[nsets] = r;
+        nsets += 1;
+    };
+    h.warm = .{
+        .queue = gpu.queue,
+        .sets = h.warm_sets[0..nsets],
+        .scratch = h.warm_scratch,
+    };
+    h.host.?.keepalive_target = .{ .ctx = &h.warm.?, .tick = mtl.keepalive.Target.tick };
+    try h.warm.?.drain();
 
     try h.host.?.start();
     h.started = true;
@@ -442,14 +485,19 @@ fn words(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.UnsupportedNemochonkDFlash2 => "NemoChonk: --drafter geometry does not match NemoChonk-Nano-95B",
         error.NoVisionTower => "NemoChonk: this checkpoint has no vision encoder; serve without --vision",
         error.ImageTokensExceeded => "NemoChonk vision: total image tokens exceed --vision-image-tokens",
+        error.Exl3RequiresMetal4Nax => "NemoChonk: EXL3 checkpoints on Metal require Apple10/M5+ Metal 4 tensor units",
+        error.MixedExl3FfnPair => "NemoChonk: mixed EXL3 and BF16 W1/W2 FFN or shared-expert pairs are unsupported",
+        error.MixedExl3FusedGroup => "NemoChonk: mixed EXL3 and BF16 projections in a fused attention group are unsupported",
+        error.Exl3TransformMismatch => "NemoChonk: fused EXL3 projections or routed experts disagree on shared .suh transform",
+        error.InvalidExl3ActiveInter => "NemoChonk: invalid EXL3 routed expert active_i or padded intermediate width",
         else => null,
     };
 }
 
 test "nemochonk metal refusal accepts --drafter while still refusing unsupported flags" {
     const t = std.testing;
-    try t.expectEqual(@as(?[]const u8, null), refusal(.{ .dir = "m", .drafter = "df2" }));
-    try t.expect(refusal(.{ .dir = "m", .tp = 2 }) != null);
+    try t.expectEqual(@as(?[]const u8, null), refusal(.{ .dir = "m", .model_type = "nemochonk", .drafter = "df2" }));
+    try t.expect(refusal(.{ .dir = "m", .model_type = "nemochonk", .tp = 2 }) != null);
 }
 
 test "nemochonk pixtralTargetSize rounds to merge step and clamps longest edge" {

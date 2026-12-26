@@ -143,3 +143,90 @@ def verdict(cap: Capacity, weights_bytes: int, *, bytes_per_token: int, max_cont
     need = smallest_class(weights_bytes, workspace_bytes, bytes_per_token, cap.reserve_bytes, default, copies)
     return pack("no", f"Needs {need} GB" if need else "Needs more memory", raised,
                 f"Its weights are {weights_bytes / GIB:.0f} GB; this machine cannot hold them beside a prompt.")
+
+
+CUDA_RELEASE_SMS = frozenset({80, 86, 110, 120, 121})
+CUDA_RELEASE_LABEL = ", ".join(f"sm_{sm}" for sm in sorted(CUDA_RELEASE_SMS))
+MIN_CUDA_SM, MAX_CUDA_SM = 70, 199
+
+
+def validate_cuda_sm(value: object, *, backend: str) -> int | None:
+    """Validate an optional CUDA SM compute capability integer and restrict it to the cuda backend."""
+    if value is None:
+        return None
+    if backend != "cuda":
+        raise ValueError("cuda_sm is only valid for the cuda backend")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("cuda_sm must be an integer")
+    if not (MIN_CUDA_SM <= value <= MAX_CUDA_SM):
+        raise ValueError(f"cuda_sm must be within {MIN_CUDA_SM}..{MAX_CUDA_SM}")
+    return value
+
+
+# Match the family format lists in zig/src/families and the extra formats in native/cuda_families.zig.
+CUDA_FORMATS = {"muse_spark": ("exl3",), "muse_glimmer": ("bf16", "fp16"), "glm_moe_dsa": ("exl3",)}
+NVFP4_FAMILIES = {"nemotron_h", "qwen3_5", "qwen3_5_moe", "qwen4", "qwen4_text", "qwen4_exp", "glm5_next"}
+FP8_FAMILIES = {"kolibri1", "qwen4", "qwen4_text", "qwen4_exp"}
+
+
+def cuda_image(sm: int) -> int | None:
+    """Match the 8.x same-major SASS rule in zig/src/cuda/kernels.zig covers()."""
+    if sm in CUDA_RELEASE_SMS:
+        return sm
+    if 80 <= sm < 90:
+        return max((target for target in CUDA_RELEASE_SMS if 80 <= target < sm), default=None)
+    return None
+
+
+def cuda_sm_notices(sm: int | None) -> list[str]:
+    if sm is None:
+        return []
+    image = cuda_image(sm)
+    if image is None:
+        return [f"No compatible CUDA kernels for sm_{sm} in the release binary ({CUDA_RELEASE_LABEL})."]
+    if sm == 110:
+        return ["Thor sm_110 includes release kernels but admits only specific single-GPU Qwen text configurations."]
+    if 80 <= sm < 90:
+        return [f"CUDA sm_{sm} can use sm_{image} release kernels. No NVFP4/FP8 serving run is recorded on sm_80 to sm_89."]
+    return []
+
+
+@dataclass(frozen=True)
+class CudaAdmission:
+    status: str | None = None
+    note: str = ""
+    refusal: str = ""
+
+
+def classify_cuda_sm(sm: int | None, family: str, quant_label: str, model_id: str, has_drafter: bool) -> CudaAdmission:
+    """Distinguish kernel coverage, documented fallback paths and native model refusals."""
+    q = quant_label.casefold()
+    if sm is not None and cuda_image(sm) is None:
+        return CudaAdmission("sm_not_in_release_binary", refusal=cuda_sm_notices(sm)[0])
+    formats = CUDA_FORMATS.get(family)
+    if formats and q not in formats:
+        return CudaAdmission(refusal=f"CUDA {family} requires {' or '.join(formats)} weights, received {quant_label}.")
+    if ("nvfp4" in q and family not in NVFP4_FAMILIES) or ("fp8" in q and family not in FP8_FAMILIES):
+        return CudaAdmission(refusal=f"No verified CUDA {quant_label} format for {family}.")
+    if family == "muse_spark" and sm != 121:
+        return CudaAdmission(refusal="Muse Spark requires two GB10 ranks with confirmed sm_121.")
+    if sm is None:
+        return CudaAdmission()
+    if sm == 110:
+        if (family == "qwen3_5" and model_id == "TensorFold/Qwen3.8-27B-MLX-4bit"
+                and has_drafter and q in {"tfq 4-bit + dflash2", "mlx-q4g64"}):
+            return CudaAdmission("release_sm_restricted", " Thor sm_110 requires single-GPU text with 4-bit DFlash2.")
+        if family == "qwen4_exp":
+            return CudaAdmission("release_sm_restricted", refusal="Cannot verify Qwen4-35B-A3B geometry for sm_110 from catalog metadata.")
+        return CudaAdmission("release_sm_restricted", refusal="Unverified sm_110 configuration. Check the Thor Qwen recipe.")
+    if 80 <= sm < 90:
+        image = cuda_image(sm)
+        if "nvfp4" in q and family in {"nemotron_h", "qwen3_5"}:
+            return CudaAdmission("sm80_89_fallback_unqualified",
+                                 f" sm_{sm} has NVFP4 fallback code without a recorded serving run.")
+        if "fp8" in q or "nvfp4" in q:
+            return CudaAdmission("sm80_89_unqualified", f" {family} {quant_label} serving is unverified on sm_{sm}.")
+        if image != sm:
+            return CudaAdmission("release_sm_compatible", f" sm_{sm} can use compatible sm_{image} release kernels.")
+        return CudaAdmission("release_sm_unmeasured", f" Release kernels include sm_{sm}. Check the specific GPU and model.")
+    return CudaAdmission("release_sm_supported")

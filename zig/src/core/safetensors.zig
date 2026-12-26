@@ -227,6 +227,8 @@ pub const Metadata = struct {
     }
 };
 
+pub const Location = @import("safetensors_location.zig").Location;
+
 /// A file mapped read-only with its header indexed.
 pub const File = struct {
     path: [:0]const u8,
@@ -234,6 +236,8 @@ pub const File = struct {
     map: Io.File.MemoryMap,
     data: usize,
     names: Header,
+    /// Prefix selection can omit stored names, so this index cannot establish a whole-file inventory.
+    filtered: bool = false,
     arena: std.heap.ArenaAllocator,
     snapshot: ?[]align(std.heap.page_size_min) u8 = null,
     snapshot_gpa: ?std.mem.Allocator = null,
@@ -266,7 +270,15 @@ pub const File = struct {
         errdefer arena.deinit();
         const names = try parseHeaderPrefixes(arena.allocator(), map.memory[8..][0..header_len], len - 8 - header_len, prefixes);
         const own = try arena.allocator().dupeSentinel(u8, label, 0);
-        return .{ .path = own, .file = owned, .map = map, .data = 8 + header_len, .names = names, .arena = arena };
+        return .{
+            .path = own,
+            .file = owned,
+            .map = map,
+            .data = 8 + header_len,
+            .names = names,
+            .filtered = prefixes.len > 0,
+            .arena = arena,
+        };
     }
 
     /// As `openHandlePrefixes`, reading into an immutable private buffer and closing the descriptor immediately.
@@ -289,6 +301,7 @@ pub const File = struct {
             .map = .{ .file = undefined, .offset = 0, .memory = snap, .section = null },
             .data = 8 + header_len,
             .names = names,
+            .filtered = prefixes.len > 0,
             .arena = arena,
             .snapshot = snap,
             .snapshot_gpa = gpa,
@@ -387,6 +400,12 @@ pub const File = struct {
         const lo = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr), page);
         const hi = std.mem.alignForward(usize, @intFromPtr(bytes.ptr) + bytes.len, page);
         _ = std.os.linux.madvise(@ptrFromInt(lo), hi - lo, std.os.linux.MADV.RANDOM);
+    }
+
+    pub fn locate(self: *const File, name: []const u8) ?Location {
+        if (self.snapshot != null) return null;
+        const e = self.names.get(name) orelse return null;
+        return .{ .file = self.file, .offset = self.data + e.begin, .len = e.end - e.begin };
     }
 
     pub fn get(self: *const File, name: []const u8) ?Tensor {

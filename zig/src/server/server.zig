@@ -36,7 +36,6 @@ pub const Identity = @import("identity.zig").Identity;
 pub const connection_arena_limit: usize = 1 << 20;
 
 pub const Config = @import("server_config.zig").Config;
-
 /// --name-priority: background by default when the id the request names is configured (openai.replyModel parity).
 pub fn namedBackground(config: Config, f: Value) bool {
     var asked = config.served_name;
@@ -87,6 +86,7 @@ pub const Server = struct {
     /// Replies are messages to recipients (`to=self` reasoning, `to=user` answer, a tool's name a call).
     recipients: bool = false,
     close_id: ?u32 = null, // the close marker's own token, when the marker is one token
+    think_open_id: ?u32 = null, // the active reasoning opener's token, when single-token
     chunks: chunk_plan.Plan = .{},
     suffix_gate: @import("suffix_gate.zig").Gate = .{},
     effort_levels: []const []const u8 = &.{},
@@ -152,32 +152,31 @@ pub const Server = struct {
     /// Recall's record (--recall), which GET and DELETE /v1/recall read and empty; main opens and closes it.
     recall: ?*api.recall_store.Store = null,
     witness: ?*@import("witness.zig").State = null, // serve owns GET /v1/execution/witness state; null: off
-    /// --vision-image-cache-mib's prepared images; null when the flag is off.
-    image_cache: ?*@import("image_cache.zig").Cache = null,
-    /// Reads what the template and tokenizer decide once: late system role, think markers, efforts, the forced close.
-    pub fn media(srv: *const Server) @import("messages.zig").Media {
+    image_cache: ?*@import("image_cache.zig").Cache = null, // --vision-image-cache-mib's prepared images; null when the flag is off
+    hive: if (@import("myelin_build_options").enabled) ?*@import("tf_myelin_server").HiveRuntime else void = if (@import("myelin_build_options").enabled) null else {}, // the live Hive landscape the /v1/myelin/hive endpoints serve
+    pub fn media(srv: *const Server) @import("messages.zig").Media { // late system role, think markers, efforts, the forced close
         return @import("input_types.zig").media(srv);
     }
-    /// The prepared-image cache keyed to the model folder now served; null when --vision-image-cache-mib is off.
-    pub fn imageCache(srv: *const Server) ?@import("image_cache.zig").Use {
+    pub fn myelinHive(srv: *Server) if (@import("myelin_build_options").enabled) ?*@import("tf_myelin_server").HiveRuntime else ?*anyopaque {
+        return if (comptime @import("myelin_build_options").enabled) srv.hive else null; // Mode A: null, no Hive type compiled
+    }
+    pub fn imageCache(srv: *const Server) ?@import("image_cache.zig").Use { // keyed to the served model folder; null when --vision-image-cache-mib is off
         const cache = srv.image_cache orelse return null;
         return .{ .cache = cache, .model = srv.config.model_dir };
     }
-    /// Effective image byte and decoded pixel limits; `override` keeps a route's own byte caps (OCR).
     pub fn imageLimits(srv: *const Server, override: ?@import("images.zig").ByteLimits) @import("images.zig").ImageLimits {
-        return srv.imageLimitsFor(override, null);
+        return srv.imageLimitsFor(override, null); // effective byte and pixel limits; `override` keeps a route's own caps (OCR)
     }
     /// Effective image limits with optional route byte and decoded-picture overrides (OCR).
     pub fn imageLimitsFor(srv: *const Server, bytes: ?@import("images.zig").ByteLimits, pic: ?@import("core").picture.Limits) @import("images.zig").ImageLimits {
         return srv.config.vision_limits.imageLimitsFor(bytes, pic);
     }
-    /// HTTP request body limit for vision routes: scales above `base` only when `vision` is enabled and bytes rise.
     pub fn requestBodyLimit(srv: *const Server, base: usize) usize {
-        return if (srv.info.vision != null) srv.config.vision_limits.bodyLimit(base) else base;
+        return if (srv.info.vision != null) srv.config.vision_limits.bodyLimit(base) else base; // vision routes: above `base` only when `vision` is on
     }
     /// HTTP request body limit for System One: scales above `base` only when `pictures` is enabled and bytes rise.
     pub fn picturesBodyLimit(srv: *const Server, base: usize) usize {
-        return if (srv.info.pictures) srv.config.vision_limits.bodyLimit(base) else base;
+        return if (srv.info.pictures) srv.config.vision_limits.bodyLimit(base) else base; // System One only
     }
     pub fn init(gpa: Allocator, io: std.Io, engine: api.Engine, text: model_text.Text, config: Config, keys: ?*auth.Store) !*Server {
         if (config.handover) try @import("handover.zig").platform(); // before anything is made: Windows refuses it
@@ -190,6 +189,7 @@ pub const Server = struct {
         slide = .{ .gpa = gpa, .io = io, .path = null, .arena = .init(gpa), .model_arena = .init(gpa) }; // moved to srv
         errdefer srv.deinit(); // a later step's failure stops the keepalive before the caller closes the engine
         srv.config.tool_id_key = null; // its key is zeroed: `tool_ids` is the one copy
+        if (comptime @import("myelin_build_options").enabled) srv.hive = try @import("tf_myelin_server").HiveRuntime.init(gpa, io); // its Hive console
         try srv.video_jobs.setLimits(config);
         srv.prompt_memo.describe(text.ctx, text.templateParts()); // the prompt memo's template set, once per model
         if (config.vision_image_cache_mib > 0) srv.image_cache = try @import("image_cache.zig").Cache.create(gpa, io, @as(usize, config.vision_image_cache_mib) << 20);
@@ -220,6 +220,7 @@ pub const Server = struct {
         const mistral_think = text.tokenId(reply_text.mistral_markers.close) != null;
         if (minimax) srv.markers = reply_text.mm_markers else if (mistral_think) srv.markers = reply_text.mistral_markers else if (srv.info.reasoning_optional and std.mem.eql(u8, srv.markers.close, reply_text.think_markers.close)) srv.markers.optional = true;
         srv.close_id = text.tokenId(srv.markers.close);
+        srv.think_open_id = text.tokenId(reply_text.openMarker(srv.markers));
         srv.recipients = recipient_reply.detect(text);
         const source = text.templateSource();
         srv.effort_levels = try fields.effortLevels(a, source);
@@ -269,6 +270,10 @@ pub const Server = struct {
         srv.keepalive = null;
     }
     pub fn deinit(srv: *Server) void {
+        if (comptime @import("myelin_build_options").enabled) if (srv.hive) |h| { // its landscape goes with it
+            h.deinit();
+            srv.hive = null;
+        };
         srv.inflight.shutdown(); // drain any pending in-flight chat learning before engine/slide tear down
         srv.media_jobs.deinit();
         if (srv.workspace) |workspace| workspace.deinit();
@@ -303,7 +308,7 @@ pub const Server = struct {
         if (instruct) if (srv.config.instruct_sampling) |set| {
             const t = number(f.get("temperature")) orelse number(set.get("temperature")) orelse
                 (if (defaults) |d| number(d.get("temperature")) else null) orelse 0;
-            if (t > 0) return set;
+            return if (t > 0) set else null;
         };
         return defaults;
     }
@@ -316,9 +321,9 @@ pub const Server = struct {
     pub fn resolveChoiceSampling(srv: *Server, cx: *Cx, f: Value, temperature: f64, prompt_ids: []const u32, instruct: bool, shared: ?*ChoiceSeed) errors.Refused!?api.Sampling {
         _ = temperature; // the request's own temperature field decides, as in the Python server
         const options = try json.newObject(cx.a);
-        const defaults = if (srv.samplingDefaults(instruct, f)) |d| try fields.parseNumbers(cx, d) else null;
-        if (defaults) |d| try merge(options, cx, d);
         const supplied = try fields.parseNumbers(cx, f);
+        const defaults = if (srv.samplingDefaults(instruct, supplied)) |d| try fields.parseNumbers(cx, d) else null;
+        if (defaults) |d| try merge(options, cx, d);
         try merge(options, cx, supplied);
         const temp = number(options.get("temperature")) orelse 0;
         if (temp <= 0) return null;
@@ -343,8 +348,8 @@ pub const Server = struct {
     /// Additive penalties use configured defaults; repetition is request-only and defaults to identity.
     pub fn resolvePenalties(srv: *Server, cx: *Cx, f: Value, instruct: bool) errors.Refused!api.Penalties {
         const options = try json.newObject(cx.a);
-        if (srv.samplingDefaults(instruct, f)) |d| try merge(options, cx, try fields.parseNumbers(cx, d));
         const supplied = try fields.parseNumbers(cx, f);
+        if (srv.samplingDefaults(instruct, supplied)) |d| try merge(options, cx, try fields.parseNumbers(cx, d));
         try merge(options, cx, supplied);
         const presence = number(options.get("presence_penalty")) orelse 0;
         const frequency = number(options.get("frequency_penalty")) orelse 0;
@@ -353,8 +358,7 @@ pub const Server = struct {
         return .{ .presence = @floatCast(presence), .frequency = @floatCast(frequency), .repetition = repetition };
     }
 
-    /// A specific engine name, or the server's backend identity when the shared host uses its default name.
-    pub fn backendName(srv: *const Server) []const u8 {
+    pub fn backendName(srv: *const Server) []const u8 { // a specific engine name, else the server's backend identity
         return if (std.mem.eql(u8, srv.info.name, "lanes") and srv.config.identity.backend.len > 0) srv.config.identity.backend else srv.info.name;
     }
 

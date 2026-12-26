@@ -49,6 +49,12 @@ const G = struct {
         g.projects += 1;
         try g.inner.project(w, x, y);
     }
+    pub fn supportsFusedArgmax(g: *const G, w: n.Model.Matrix) bool {
+        return g.inner.supportsFusedArgmax(w);
+    }
+    pub fn projectArgmax(g: *G, s: *n.Scratch, w: n.Model.Matrix, x: Tensor, output: B.Buffer, offset: usize) !void {
+        try g.inner.projectArgmax(s, w, x, output, offset);
+    }
     pub fn hcNorm(g: *G, w: n.Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
         try g.inner.hcNorm(w, x, sums, y, eps);
     }
@@ -92,15 +98,16 @@ const Loader = struct {
     }
 };
 const E = @import("engine.zig").Engine(G);
-/// The target picks 0 except where position % 7 is 3: some drafts land, some do not.
+/// The target picks 0 except where position % 7 is 3: some drafts land, some do not; sampled rows draw by key.
 const D = struct {
     rows: usize = 16,
     out: [256]u32 = @splat(0),
     pub const bytes = @import("drafted_lanes_test.zig").D.bytes;
     pub fn deinitDrained(_: *D) void {}
-    pub fn draw(d: *D, x: E.Tensor, off: usize, positions: []const u64, _: ?L.Sampling, _: []const u32) !void {
+    pub fn draw(d: *D, x: E.Tensor, off: usize, positions: []const u64, sampling: ?L.Sampling, _: []const u32) !void {
         try t.expectEqual(x.rows, positions.len);
-        for (positions, 0..) |position, r| d.out[off / 4 + r] = if (position % 7 == 3) 9 else 0;
+        const seed = if (sampling) |s| if (s.temperature > 0) s.seed else null else null;
+        for (positions, 0..) |position, r| d.out[off / 4 + r] = if (seed) |k| @intCast(1 + (k +% position *% 5) % 13) else if (position % 7 == 3) 9 else 0;
     }
     pub fn read(d: *D, off: usize, out: []u32) !void {
         @memcpy(out, d.out[off / 4 ..][0..out.len]);
@@ -112,6 +119,8 @@ const M = @import("mtp_drafter.zig").Drafter(E, A, L);
 /// Passes every call to the head and hashes the drafts it hands the target, in order.
 const Record = struct {
     inner: L.drafter.Drafter,
+    spans: std.hash.Wyhash = .init(0),
+    prefix_calls: usize = 0,
     hash: std.hash.Wyhash = .init(0),
     drafts: usize = 0,
     fn of(p: *anyopaque) *Record {
@@ -127,7 +136,12 @@ const Record = struct {
         return of(p).inner.vtable.open(of(p).inner.ptr, s);
     }
     fn absorb(p: *anyopaque, items: []const L.drafter.Absorb) !void {
-        return of(p).inner.vtable.absorb(of(p).inner.ptr, items);
+        const r = of(p);
+        for (items) |item| if (item.prompt) {
+            r.prefix_calls += 1;
+            r.spans.update(std.mem.asBytes(&[2]u64{ item.start, item.features.rows }));
+        };
+        return r.inner.vtable.absorb(r.inner.ptr, items);
     }
     fn hold(p: *anyopaque, items: []const L.drafter.Hold) !void {
         return of(p).inner.vtable.hold(of(p).inner.ptr, items);
@@ -171,13 +185,14 @@ const Pack = struct {
     }
 };
 
-const Case = struct { streams: usize = 1, len: usize, absorb_rows: usize, depth: u32 = 4, cancel: bool = false };
+const Case = struct { streams: usize = 1, len: usize, absorb_rows: usize, depth: u32 = 4, cancel: bool = false, early: bool = false, marks: []const u32 = &.{} };
 /// What one run leaves: each stream's head cache and target feature ring after its prompt, drafts, replies, counts.
 const Run = struct {
     state: [4]u64 = @splat(0),
     rows: [4]u64 = @splat(0),
     after: [4]u64 = @splat(0), // the head's cache and last row after the run
     drafts: u64 = 0,
+    spans: u64 = 0,
     replies: u64 = 0,
     drafted: usize = 0,
     prompt_reads: usize = 0,
@@ -201,6 +216,23 @@ fn digest(parts: []const []const u8) u64 {
     return h.final();
 }
 
+const Handoff = struct {
+    head: *M,
+    record: *Record,
+    prefix_calls: usize = 0,
+    stream: *L.Stream,
+    calls: usize = 0,
+    tokens: usize = 0,
+    passes: u64 = 0,
+    fn sent(ptr: *anyopaque) void {
+        const h: *@This() = @ptrCast(@alignCast(ptr));
+        h.calls += 1;
+        h.prefix_calls = h.record.prefix_calls;
+        h.tokens = h.stream.emitted().len;
+        h.passes = h.head.prompt_passes;
+    }
+};
+
 fn run(pack: *const Pack, case: Case, reference: bool) !Run {
     var p: cfg.Problem = .{};
     var b: B = .{};
@@ -219,6 +251,7 @@ fn run(pack: *const Pack, case: Case, reference: bool) !Run {
     var record: Record = .{ .inner = head.drafter() };
     var wrap = try L.drafted.Drafted.init(a, adapter.backend(), record.drafter());
     defer wrap.deinit();
+    if (case.early) wrap.defer_prompt_rows = e.o.window;
     var config = try L.Config.init(a, wrap.facts(adapter.facts()), 8, 7);
     defer config.deinit(a);
     config.timed = false;
@@ -227,12 +260,12 @@ fn run(pack: *const Pack, case: Case, reference: bool) !Run {
     defer core.deinit();
     var bufs: [5][64]u32 = undefined;
     var ss: [4]L.Stream = undefined;
-    for (ss[0..case.streams], 0..) |*s, i| s.* = try L.Stream.init(a, .{ .id = "abcd"[i..][0..1], .prompt = promptOf(&bufs[i], case.len, i), .max_new = 12, .drafts = true });
+    for (ss[0..case.streams], 0..) |*s, i| s.* = try L.Stream.init(a, .{ .id = "abcd"[i..][0..1], .prompt = promptOf(&bufs[i], case.len, i), .max_new = 12, .drafts = true, .reuse = .{ .marks = case.marks } });
     defer for (ss[0..case.streams]) |*s| s.deinit(a);
     const stepped = wrap.backend();
     if (case.cancel) {
         // A stream stopped after two prompt steps leaves its slot to the next; nothing it absorbed may leak.
-        var gone = try L.Stream.init(a, .{ .id = "x", .prompt = promptOf(&bufs[4], case.len, 9), .max_new = 12, .drafts = true });
+        var gone = try L.Stream.init(a, .{ .id = "x", .prompt = promptOf(&bufs[4], case.len, 9), .max_new = 12, .drafts = true, .reuse = .{ .marks = case.marks } });
         defer gone.deinit(a);
         for (0..2) |_| try t.expect(!try stepped.vtable.prefill_step.?(stepped.ptr, &gone, 0));
         try stepped.vtable.cancel_prefill.?(stepped.ptr, &gone);
@@ -246,7 +279,19 @@ fn run(pack: *const Pack, case: Case, reference: bool) !Run {
     const skips = head.prompt_skips;
     for (ss[0..case.streams]) |*s| {
         var first = true;
-        while (!try core.fillStream(s, first)) first = false;
+        var h: Handoff = .{ .head = head, .record = &record, .stream = s };
+        const calls = record.prefix_calls;
+        const before = head.prompt_passes;
+        while (!try core.fillStreamCommitted(s, first, .{ .ptr = &h, .call = Handoff.sent }, 0)) first = false;
+        if (case.early) {
+            try t.expectEqual(1, h.calls);
+            try t.expectEqual(1, h.tokens);
+            if (case.len <= e.o.window + 1 and case.marks.len <= 1) {
+                try t.expectEqual(before, h.passes);
+                try t.expectEqual(calls, h.prefix_calls);
+            }
+            try t.expect(h.passes < head.prompt_passes);
+        }
     }
     out.prompt_reads = b.reads - reads;
     out.prompt_copies = b.copies - copies;
@@ -269,6 +314,7 @@ fn run(pack: *const Pack, case: Case, reference: bool) !Run {
     }
     out.replies = replies.final();
     out.drafts = record.hash.final();
+    out.spans = record.spans.final();
     return out;
 }
 
@@ -319,4 +365,123 @@ test "Qwen4 MTP prompt: a 40-row prompt pass copies its ring rows in at most two
     try t.expectEqual(@as(u64, 1), new.skips);
     // Omitting the unused queries also saves one pack copy per row.
     try t.expectEqual(old.prompt_copies - 39 - 39, new.prompt_copies);
+}
+
+const Fused = struct { calls: usize, drafts: u64, replies: u64, drafted: u64, accepted: u64 };
+fn fusedRun(pack: *const Pack, sampling: ?L.Sampling, fused: bool) !Fused {
+    var p: cfg.Problem = .{};
+    var b: B = .{};
+    const e = try E.open(a, t.io, pack.path, &b, .{ .capacity = 64, .window = 8, .streams = 1, .budget = std.math.maxInt(u64) }, &p, Loader{});
+    defer e.close() catch unreachable;
+    e.gpu.inner.fused_argmax = fused;
+    var d: D = .{};
+    var adapter = try A.init(a, e, &d);
+    defer adapter.deinitDrained();
+    const head = try M.load(a, e, &adapter, 3, 64, std.math.maxInt(u64), &p);
+    defer head.deinitDrained();
+    var record: Record = .{ .inner = head.drafter() };
+    var wrap = try L.drafted.Drafted.init(a, adapter.backend(), record.drafter());
+    defer wrap.deinit();
+    var config = try L.Config.init(a, wrap.facts(adapter.facts()), 8, 7);
+    defer config.deinit(a);
+    config.timed = false;
+    var clock: L.backend.WallClock = .{ .io = t.io };
+    var core = L.Engine.init(a, &config, wrap.backend(), clock.clock());
+    defer core.deinit();
+    var buf: [64]u32 = undefined;
+    var s = try L.Stream.init(a, .{ .id = "s", .prompt = promptOf(&buf, 24, 0), .max_new = 12, .drafts = true, .sampling = sampling });
+    defer s.deinit(a);
+    try core.addStream(&s);
+    while (core.activeCount() > 0) try core.step();
+    return .{ .calls = e.gpu.inner.fused_calls, .drafts = record.hash.final(), .replies = digest(&.{std.mem.sliceAsBytes(s.emitted())}), .drafted = s.drafted, .accepted = s.accepted };
+}
+
+test "Qwen4 MTP sampled drafts: nonzero weights take the fused argmax for greedy and temperature-0 holds only" {
+    var pack = try Pack.open();
+    defer pack.close();
+    const zero_t: L.Sampling = .{ .seed = 7, .temperature = 0, .top_k = 0, .top_p = 1 };
+    const greedy = try fusedRun(&pack, null, false);
+    try t.expectEqual(@as(usize, 0), greedy.calls);
+    for ([_]?L.Sampling{ null, zero_t }) |s| {
+        const fused = try fusedRun(&pack, s, true);
+        try t.expect(fused.calls > 0 and fused.drafted > 0);
+        try t.expectEqual(greedy.drafts, fused.drafts);
+        try t.expectEqual(greedy.replies, fused.replies);
+    }
+    const sampled: L.Sampling = .{ .seed = 7, .temperature = 0.8, .top_k = 0, .top_p = 1 };
+    const plain = try fusedRun(&pack, sampled, false);
+    const fused = try fusedRun(&pack, sampled, true);
+    try t.expectEqual(@as(usize, 0), fused.calls);
+    try t.expectEqual(plain.drafts, fused.drafts);
+    try t.expectEqual(plain.replies, fused.replies);
+    try t.expect(fused.drafted > 0 and fused.accepted + 3 >= fused.drafted);
+}
+
+test "Qwen4 MTP prompt: handing off token one before the head preserves passes, ring, state and proposals" {
+    var pack = try Pack.open();
+    defer pack.close();
+    for ([_]usize{ 1, 5, 8, 9, 24, 40 }) |len| for ([_]usize{ 8, 12, 64 }) |rows| {
+        var c: Case = .{ .len = len, .absorb_rows = rows, .streams = 2, .cancel = len > 16 };
+        const baseline = try run(&pack, c, false);
+        c.early = true;
+        try t.expectEqualDeep(baseline, try run(&pack, c, false));
+    };
+}
+
+test "Qwen4 MTP prompt: cache cuts keep their absorb boundaries after the first token" {
+    var pack = try Pack.open();
+    defer pack.close();
+    for ([_]Case{
+        .{ .len = 8, .absorb_rows = 8, .marks = &.{5} },
+        .{ .len = 8, .absorb_rows = 12, .marks = &.{6} },
+        .{ .len = 8, .absorb_rows = 8, .marks = &.{ 2, 5, 7 } },
+        .{ .len = 24, .absorb_rows = 12, .marks = &.{ 17, 21 }, .cancel = true },
+    }) |case| {
+        const baseline = try run(&pack, case, false);
+        var early = case;
+        early.early = true;
+        try t.expectEqualDeep(baseline, try run(&pack, early, false));
+    }
+}
+
+test "Qwen4 MTP prompt: a warm pass saves the target without writing the draft ring" {
+    var pack = try Pack.open();
+    defer pack.close();
+    var p: cfg.Problem = .{};
+    var b: B = .{};
+    const e = try E.open(a, t.io, pack.path, &b, .{ .capacity = 64, .window = 8, .streams = 1, .budget = std.math.maxInt(u64) }, &p, Loader{});
+    defer e.close() catch unreachable;
+    var d: D = .{};
+    var adapter = try A.init(a, e, &d);
+    defer adapter.deinitDrained();
+    const head = try M.load(a, e, &adapter, 1, 8, std.math.maxInt(u64), &p);
+    defer head.deinitDrained();
+    var wrap = try L.drafted.Drafted.init(a, adapter.backend(), head.drafter());
+    defer wrap.deinit();
+    const be = wrap.backend();
+    var hooks: @import("lane_snapshots.zig").Hooks(A, @import("core").api.prompt_cache) = .{ .adapter = &adapter };
+    defer hooks.reclaimDrained();
+    const cache = hooks.snapshots();
+    var buf: [16]u32 = undefined;
+    const ids = promptOf(&buf, 16, 0);
+    const slot = &e.slots[0];
+    @memset(slot.rows.?, 0xa5);
+    var warm = try L.Stream.init(a, .{ .id = "warm", .prompt = ids[0..12], .max_new = 0, .drafts = true });
+    defer warm.deinit(a);
+    const saved = blk: {
+        try be.prefill(&warm);
+        defer be.release(&warm);
+        try t.expectEqual(0, slot.rows_end);
+        for (slot.rows.?) |byte| try t.expectEqual(0xa5, byte);
+        try t.expect(slot.has_logits);
+        break :blk try cache.vtable.save(cache.ptr, &warm, 12);
+    };
+    defer cache.vtable.drop(cache.ptr, saved);
+    var next = try L.Stream.init(a, .{ .id = "next", .prompt = ids, .max_new = 4, .drafts = true, .reuse = .{ .saved = saved, .at = 12 } });
+    defer next.deinit(a);
+    try be.prefill(&next);
+    defer be.release(&next);
+    try t.expectEqual(12, next.cached);
+    try t.expectEqual(ids.len, slot.rows_end);
+    try t.expect(head.prompt_passes > 0);
 }

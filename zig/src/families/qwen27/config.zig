@@ -312,11 +312,11 @@ pub fn isSenseNovaRoot(gpa: std.mem.Allocator, json: []const u8) bool {
     return mt == .string and std.mem.eql(u8, mt.string, "sensenova_loop");
 }
 
-/// Resolved context ceiling for a `sensenova_loop` checkpoint directory under optional `--rope-yarn`.
-pub fn senseNovaMaxContext(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, rope_yarn: ?f64) !usize {
+/// Resolved context ceiling for a `qwen27` checkpoint directory under optional `--rope-yarn`.
+pub fn maxContext(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, rope_yarn: ?f64) !usize {
     const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
     defer gpa.free(path);
-    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 << 20));
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
     defer gpa.free(text);
     const gen_path = try std.fs.path.join(gpa, &.{ dir, "generation_config.json" });
     defer gpa.free(gen_path);
@@ -324,6 +324,9 @@ pub fn senseNovaMaxContext(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, 
     defer if (gen_text) |gt| gpa.free(gt);
     return (try parseWithOptions(gpa, text, gen_text, .{ .rope_yarn = rope_yarn })).max_position;
 }
+
+/// Alias kept for existing SenseNova callers.
+pub const senseNovaMaxContext = maxContext;
 
 pub fn parseWithOptions(gpa: std.mem.Allocator, json: []const u8, generation: ?[]const u8, opts: ParseOptions) !Config {
     var p: Problem = .{};
@@ -358,8 +361,6 @@ pub fn parseWithOptionsWhy(gpa: std.mem.Allocator, json: []const u8, generation:
         break :blk try integer(v, false, tower.at("head_dim"), p);
     } else hidden / heads;
     const rope = rope_config.params(t) catch return error.BadConfig;
-    // theta alone: non-SenseNova checkpoints refuse YaRN/rope_scaling and --rope-yarn as before
-    if (!looped and (opts.rope_yarn != null or rope_config.typed(rope) != null or rope_config.legacy(if (t.contains("rope_scaling")) t else root))) return error.UnsupportedRopeScaling;
     const rp: ?fields.Reader = if (rope) |r| .{ .object = r, .source = "config.json rope_parameters", .problem = p } else null;
     const factor = if (rp) |r| try optional(r, "partial_rotary_factor", try optional(tower, "partial_rotary_factor", 0.25)) else try optional(tower, "partial_rotary_factor", 0.25);
     if (factor <= 0 or factor > 1) return error.BadConfig;
@@ -394,8 +395,9 @@ pub fn parseWithOptionsWhy(gpa: std.mem.Allocator, json: []const u8, generation:
     } else if (looped) if (root.get("max_position_embeddings")) |v| {
         c.max_position = try integer(v, false, .{ .source = "config.json", .key = "max_position_embeddings" }, p);
     };
-    if (looped) {
+    {
         const res = try yarn.resolve(t, root, rope, c.rope_theta, c.max_position, opts.rope_yarn);
+        if (res.rope == .yarn and c.rope_dims != 64) return error.UnsupportedRopeScaling;
         c.rope = res.rope;
         c.max_position = res.ceiling;
     }
@@ -409,10 +411,18 @@ pub fn parseWithOptionsWhy(gpa: std.mem.Allocator, json: []const u8, generation:
         if (v != .array or v.array.items.len != 3) return error.BadConfig;
         for (v.array.items, 0..) |x, i| c.mrope_section[i] = try integer(x, true, .{ .source = "config.json rope_parameters", .key = "mrope_section" }, p);
     };
+    var gen: ?std.json.Parsed(std.json.Value) = null;
+    defer if (gen) |g| g.deinit();
+    var gen_obj: ?std.json.ObjectMap = null;
     if (looped) {
         if (comptime @hasDecl(@import("core"), "sensenova_loop")) {
             const sn_cfg = @import("core").sensenova_loop.config;
-            const sn = try sn_cfg.Config.parseWithGeneration(gpa, json, generation);
+            if (generation) |text| {
+                gen = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
+                if (gen.?.value != .object) return error.InvalidConfig;
+                gen_obj = gen.?.value.object;
+            }
+            const sn = try sn_cfg.Config.parseParsed(root, gen_obj);
             var step_buf: [max_layers]sn_cfg.ExecutionStep = undefined;
             const steps = try sn.fillPlan(&step_buf, opts.loops);
             c.looped = true;
@@ -437,7 +447,7 @@ pub fn parseWithOptionsWhy(gpa: std.mem.Allocator, json: []const u8, generation:
         var full: [max_layers]bool = undefined;
         try layer_pattern.read(full[0..c.layers], t);
         for (c.kinds[0..c.layers], full[0..c.layers]) |*k, f| k.* = if (f) .attention else .linear;
-        if (!routed) if (root.get("quantization_config")) |qv| if (qv == .object) {
+        if (root.get("quantization_config")) |qv| if (qv == .object) {
             if (qv.object.get("quant_method")) |qm| if (qm == .string and std.ascii.eqlIgnoreCase(qm.string, "exl3")) {
                 c.exl3 = true;
                 c.shift_norms = true;
@@ -445,9 +455,11 @@ pub fn parseWithOptionsWhy(gpa: std.mem.Allocator, json: []const u8, generation:
         };
     }
     // generation_config.json is parsed before config.json's ids: only when both are bad does the refusal differ
-    const gen = if (generation) |text| try std.json.parseFromSlice(std.json.Value, gpa, text, .{}) else null;
-    defer if (gen) |g| g.deinit();
-    const gen_doc: std.json.Value = if (gen) |g| .{ .object = try object(g.value) } else .null;
+    if (gen == null) if (generation) |text| {
+        gen = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
+        gen_obj = try object(gen.?.value);
+    };
+    const gen_doc: std.json.Value = if (gen_obj) |o| .{ .object = o } else .null;
     const ids = eos_ids.collect(&c.eos, eos_ids.qwen35, parsed.value, .{ .object = t }, gen_doc, c.vocab) catch |e| return switch (e) {
         error.BadEosValue => error.BadConfig,
         else => e,

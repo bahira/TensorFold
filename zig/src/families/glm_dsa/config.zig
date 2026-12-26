@@ -1,5 +1,7 @@
 //! GLM-5.3's shape (model_type glm_moe_dsa) from config.json, and one Mac's share of it under tensor parallelism.
 const std = @import("std");
+const fields = @import("config_fields");
+const cf = fields.Family(error.BadConfig);
 
 pub const max_layers = 96;
 const exlr8_manifest = "manifests/exlr8-manifest-home.json";
@@ -123,32 +125,19 @@ pub const Config = struct {
 };
 
 fn int(o: std.json.ObjectMap, key: []const u8) !i64 {
-    const v = o.get(key) orelse return error.BadConfig;
-    return if (v == .integer) v.integer else error.BadConfig;
+    return cf.int(i64, o, key, fields.any_int);
 }
 
 fn u32Field(o: std.json.ObjectMap, key: []const u8) !u32 {
-    return std.math.cast(u32, try int(o, key)) orelse error.BadConfig;
+    return cf.int(u32, o, key, .{});
 }
 
 fn optInt(o: std.json.ObjectMap, key: []const u8, default: i64) !i64 {
-    const v = o.get(key) orelse return default;
-    return if (v == .integer) v.integer else error.BadConfig;
+    return cf.optInt(i64, o, key, .refused, fields.any_int, default);
 }
 
-fn float(o: std.json.ObjectMap, key: []const u8) !f64 {
-    const v = o.get(key) orelse return error.BadConfig;
-    return switch (v) {
-        .float => |f| f,
-        .integer => |i| @floatFromInt(i),
-        else => error.BadConfig,
-    };
-}
-
-fn str(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const v = o.get(key) orelse return null;
-    return if (v == .string) v.string else null;
-}
+const float = cf.floatField;
+const str = cf.optString;
 
 /// config.json of a glm_moe_dsa checkpoint; a shape the kernels do not take is refused.
 pub fn parse(gpa: std.mem.Allocator, json: []const u8) !Config {
@@ -157,6 +146,11 @@ pub fn parse(gpa: std.mem.Allocator, json: []const u8) !Config {
     if (parsed.value != .object) return error.BadConfig;
     const t = parsed.value.object;
     if (!std.mem.eql(u8, str(t, "model_type") orelse "", "glm_moe_dsa")) return error.NotGlmMoeDsa;
+    return fromText(t);
+}
+
+/// The layer fields of `t`, whichever model_type holds them (GLM-5.4 nests them in text_config).
+pub fn fromText(t: std.json.ObjectMap) !Config {
     var c: Config = .{};
     c.hidden = try u32Field(t, "hidden_size");
     c.layers = try u32Field(t, "num_hidden_layers");
@@ -166,6 +160,8 @@ pub fn parse(gpa: std.mem.Allocator, json: []const u8) !Config {
     c.dense_inter = try u32Field(t, "intermediate_size");
     c.experts = try u32Field(t, "n_routed_experts");
     c.topk = try u32Field(t, "num_experts_per_tok");
+    if (c.experts == 0 or c.experts > 256 or c.topk == 0 or c.topk > c.experts or c.topk > 8)
+        return error.UnsupportedGlmShape;
     c.moe_inter = try u32Field(t, "moe_intermediate_size");
     c.routed_scale = @floatCast(try float(t, "routed_scaling_factor"));
     c.heads = try u32Field(t, "num_attention_heads");

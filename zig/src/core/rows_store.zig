@@ -78,17 +78,16 @@ pub const Options = struct {
     longest: u32 = 0, // the longest state the host keeps: the permit takes one whole, within the RAM store's budget
     slots: ?usize = null, // --checkpoint-slots: the RAM store's states at most, beside this one (null: the family's)
     max_age_s: u64 = 0,
+    eviction: ?@import("eviction_spill.zig").Options = null,
     cadence: ?cadence.Policy = null, // null reads TF_IMPRINT_MIN_* strictly at open; set overrides in host tests
+    compress: ?bool = null, // null inherits store.rules.lossless_compress on attach, else false
 };
 
 /// The store under `o`, the RAM store's disk: `o.slots` bounds what it keeps in RAM.
 pub fn attach(gpa: Allocator, store: *pc.Store, o: Options) !*Rows {
-    const r = try Rows.open(gpa, store.family, o);
-    r.sliced.eviction_bytes = @min(write.coldCharge(r, o.longest) catch 0, store.budget); // eviction allowance only
-    write.slice.noteHostPlan(r);
-    store.disk = r;
-    if (o.slots) |n| store.most = n;
-    return r;
+    var options = o;
+    if (options.compress == null) options.compress = store.rules.lossless_compress;
+    return @import("prompt_cache_eviction_spill.zig").attach(gpa, store, options, Rows.init, Rows.open);
 }
 
 /// Where --spill-gib's states live: $HOME/.cache/tensorfold/spilled, beside the learned states' root.
@@ -125,6 +124,8 @@ pub const Rows = struct {
     spill: Spill = .off,
     file_io: file.IO = .{},
     worker: ?*write.io.Worker = null,
+    eviction: ?*@import("eviction_spill.zig").Store = null,
+    eviction_store: ?*pc.Store = null,
     staging_bytes: u64 = 1 << 30,
     sliced: write.Sliced = .{},
     sync_writes: bool = false,
@@ -140,6 +141,8 @@ pub const Rows = struct {
     second_sight: @import("rows_second_sight.zig").SecondSight = .{},
     cadence: cadence.Cadence = .{},
     read_cache: @import("rows_read_cache.zig").Cache = .{},
+    compress: bool = false,
+    compress_ratio: @import("rows_compress_io.zig").Ratio = .{},
     forget_pending: @import("rows_forget.zig").Pending = .{},
     pinned_disk: ?Name = null, // disk state being restored: skipped by disk eviction while making RAM room
 
@@ -154,11 +157,13 @@ pub const Rows = struct {
         try r.settle(&dropped);
         r.expire(true);
         r.stamp();
-        r.sync_writes = o.sync_writes or (if (platform.c.getenv("TENSORFOLD_ROWS_SYNC")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
+        r.sync_writes = o.sync_writes or try platform.environment.read(bool, "TENSORFOLD_ROWS_SYNC", false);
         r.reclaim_others = o.reclaim_others;
         r.staging_bytes = o.staging_bytes;
         r.next_job = @truncate(@as(u128, @intCast(write.nowNs())));
         r.verify = if (platform.c.getenv("TF_IMPRINT_VERIFY")) |v| v[0] == '1' else false;
+        r.compress = @import("prompt_cache_compress.zig").enabledFromEnv(o.compress orelse false);
+        r.read_cache.compress = r.compress;
         return r;
     }
 
@@ -180,6 +185,7 @@ pub const Rows = struct {
 
     pub fn deinit(r: *Rows) void {
         write.stop(r, write.nowNs());
+        if (r.eviction) |worker| worker.close();
         if (r.fetch) |f| f.destroy();
         r.read_cache.deinit(r.gpa);
         r.forget_pending.deinit(r.gpa);
@@ -329,6 +335,9 @@ pub const Rows = struct {
     }
 
     pub const overCap = expiry.overCap;
+    pub fn estimateBytes(r: *const Rows, raw_bytes: u64) u64 {
+        return if (r.compress) r.compress_ratio.estimate(raw_bytes) else raw_bytes;
+    }
     /// Room for `bytes` more under the cap: other identities first (least recently opened), then this one's by value.
     pub fn room(r: *Rows, bytes: u64) bool {
         const others = if (r.reclaim_others) r.over.total(dirs.sizeOthers(r.root, r.dir, &r.over.bad)) orelse return false else 0;
@@ -386,7 +395,7 @@ pub const Rows = struct {
 
     const Day = struct { day: u64, bytes: u64 };
 
-    fn written(r: *const Rows) Day {
+    pub fn written(r: *const Rows) Day {
         const today = dayNow();
         var buf: [1100]u8 = undefined;
         const p = std.fmt.bufPrintSentinel(&buf, "{s}/written", .{r.root}, 0) catch return .{ .day = today, .bytes = std.math.maxInt(u64) };
@@ -414,6 +423,7 @@ pub const Rows = struct {
 
     /// Every state and block of this identity forgotten (DELETE /v1/imprint); the queue too. The bytes freed.
     pub fn forgetAll(r: *Rows) u64 {
+        if (r.eviction) |worker| return worker.forget();
         write.fence(r);
         r.read_cache.clear(r.gpa);
         r.forget_pending.clear(r.gpa);
@@ -512,7 +522,7 @@ pub const Rows = struct {
             }
             r.ref(wants.items, 1);
             s.rows = 0;
-            for (wants.items) |w| s.rows += w.bytes;
+            for (wants.items) |w| s.rows += if (r.blocks.get(chain.stem(w.name))) |b| b.bytes else w.bytes;
             i += 1;
         }
         const named = r.blocks.count();

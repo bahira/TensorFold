@@ -2,6 +2,7 @@
 const std = @import("std");
 const mtl = @import("metal");
 const api = @import("engine_api");
+const vision_bridge = api.vision_bridge;
 const tf = @import("tensorfold");
 const g = tf.gemma4;
 const lanes = tf.lanes;
@@ -208,6 +209,7 @@ fn enableCache(h: *Host, a: std.mem.Allocator, o: api.Open, served: u32, window:
     // a prompt chunk's rows are its own arithmetic: keep and resume only where the request's chunks start
     const rules: api.prompt_cache.Rules = .{ .planned = true, .grid = g.state.chunk_rows, .min_prompt = 0 };
     h.cache = api.prompt_cache.Store.init(h.gpa, .{ .ptr = h, .vtable = &.{ .bytes = Snaps.bytes, .save = Snaps.save, .restore = Snaps.restore, .drop = Snaps.drop, .rows = &disk.image } }, rules, plan.budget_bytes);
+    _ = try h.cache.?.enableLosslessRam(.auto);
     h.host.cache = &h.cache.?;
     h.host.info_.prompt_cache = true;
     h.host.info_.prompt_cache_plan = plan;
@@ -235,6 +237,5 @@ test "the default prompt-cache budget counts the released bytes as still held; a
 /// Info.vision's prepare (on the HTTP thread); the template writes <|image|> alone: the server adds boi and eoi.
 fn prepareImage(ctx: *anyopaque, a: std.mem.Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
     const h: *Host = @ptrCast(@alignCast(ctx));
-    const p = try g.image_steps.prepare(h.io, a, bytes, max_tokens, h.model.vision.?.layout());
-    return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
+    return vision_bridge.preparedImage(try g.image_steps.prepare(h.io, a, bytes, max_tokens, h.model.vision.?.layout()));
 }

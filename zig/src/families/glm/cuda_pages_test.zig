@@ -92,7 +92,7 @@ const Fake = struct {
         f.e.share_pages = false;
         f.e.images = null;
         f.e.settings = .{};
-        f.e.mtp = true; // the target MTP head's part on every page (DFlash2 tests turn it off)
+        f.e.mtp, f.e.has_drafter = .{ true, false }; // target MTP head on every page; DFlash2 tests disable it
         f.e.w = undefined;
         f.e.w.config = .{};
         f.e.w.share = try shard.Share.of(&f.e.w.config, 0, 2);
@@ -403,7 +403,7 @@ const States = struct {
     const vtable: radix.Snapshots.VTable = .{ .bytes = bytes, .save = save, .restore = restore, .drop = drop };
 };
 
-/// The shared store over GLM's pool as native/cuda_prompt_pages.zig opens it from GLM's decls, without the server.
+/// The shared store over GLM's pool as native/prompt_pages.zig opens it from GLM's decls, without the server.
 const Store = struct {
     gpa: std.mem.Allocator,
     store: radix.Store,

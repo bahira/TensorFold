@@ -1,5 +1,7 @@
 //! Admission for LFM2.5-24B-A2B MLX affine checkpoints: pinned geometry, 4-, 6- or 8-bit groups of 64, a tied head.
 const std = @import("std");
+const fields = @import("config_fields");
+const cf = fields.Family(error.BadLfmConfig);
 
 pub const hidden = 2048;
 pub const vocab = 128000;
@@ -29,7 +31,7 @@ pub const Config = struct {
     pub fn read(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Config {
         const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
         defer gpa.free(path);
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 22));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
         defer gpa.free(bytes);
         return parse(gpa, bytes);
     }
@@ -40,26 +42,15 @@ pub const Config = struct {
     }
 };
 
-fn object(v: std.json.Value) !std.json.ObjectMap {
-    return if (v == .object) v.object else error.BadLfmConfig;
-}
+const object = cf.object;
+const number = cf.float;
 
 fn field(o: std.json.ObjectMap, key: []const u8) !std.json.Value {
     return o.get(key) orelse error.BadLfmConfig;
 }
 
-fn number(v: std.json.Value) !f64 {
-    return switch (v) {
-        .integer => |i| @floatFromInt(i),
-        .float => |f| f,
-        else => error.BadLfmConfig,
-    };
-}
-
 fn integer(o: std.json.ObjectMap, key: []const u8) !usize {
-    const v = try field(o, key);
-    if (v != .integer or v.integer < 1) return error.BadLfmConfig;
-    return @intCast(v.integer);
+    return cf.int(usize, o, key, .{ .min = 1 });
 }
 
 fn string(o: std.json.ObjectMap, key: []const u8, expected: []const u8) !void {

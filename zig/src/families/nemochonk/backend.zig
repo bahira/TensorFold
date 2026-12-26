@@ -1,5 +1,6 @@
 //! NemoChonk resident Metal backend implementing `lanes.backend.Backend` with concurrent Metal 4 compute encoding
 const std = @import("std");
+const builtin = @import("builtin");
 const mtl = @import("metal");
 const lanes = @import("lanes");
 const be = lanes.backend;
@@ -12,14 +13,28 @@ const Kernels = @import("kernels.zig").Kernels;
 const kernels = @import("kernels.zig");
 const prefill_mod = @import("backend_prefill.zig");
 const tree_mod = @import("backend_tree.zig");
+const costs = @import("backend_costs.zig");
 const taps_mod = @import("taps.zig");
 const backend_taps = @import("backend_taps.zig");
 const vision = @import("vision.zig");
+const draw32 = @import("draw32.zig");
 
-pub const gpu_rows: usize = 2048;
+pub const gpu_rows: usize = 6144;
 pub fn prefillRows(c: *const @import("config.zig").Config) u32 {
-    _ = c;
-    return @intCast(gpu_rows);
+    return prefillRowsEx(c, false);
+}
+
+pub fn prefillRowsEx(c: *const @import("config.zig").Config, has_exl3: bool) u32 {
+    if (comptime builtin.os.tag == .macos) {
+        if (has_exl3 and c.hidden >= 4096) {
+            var ram: u64 = 0;
+            var rlen: usize = @sizeOf(u64);
+            if (std.c.sysctlbyname("hw.memsize", &ram, &rlen, null, 0) == 0 and ram >= 384 * 1024 * 1024 * 1024) {
+                return 6144;
+            }
+        }
+    }
+    return 2048;
 }
 pub const window: u32 = 16;
 
@@ -41,6 +56,7 @@ pub const Slot = struct {
     held_count: u32 = 0,
     held: [16]u32 = @splat(0),
     held_parents: [16]i32 = @splat(-1),
+    held_is_tree: bool = false,
     tree_verified: bool = false,
     /// GPU argmax of last target row (valid when no grammar mask & greedy).
     last_argmax: u32 = 0,
@@ -71,6 +87,7 @@ pub const Metal = struct {
     pending_draft: ?PendingDraft = null,
     pending_commit: ?tree_mod.PendingCommit = null,
     taps: ?backend_taps.TapStore = null,
+    raw_tap_readout: bool = false,
     on_release: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, *lanes.Stream) void } = null,
     on_restore: ?struct { ctx: *anyopaque, func: *const fn (*anyopaque, *lanes.Stream, *const @import("snapshot.zig").Snap) anyerror!void } = null,
     values: []f32,
@@ -105,6 +122,7 @@ pub const Metal = struct {
         vis_image_tokens: u32,
     ) !*Metal {
         if (streams == 0 or streams > 8 or capacity == 0) return error.InvalidNemochonkCapacity;
+        if (graph.model.has_exl3 and !k.exl3.hasNax()) return error.Exl3RequiresMetal4Nax;
         const m = try a.create(Metal);
         errdefer a.destroy(m);
         const c = graph.c;
@@ -115,7 +133,7 @@ pub const Metal = struct {
             .max_ctx = capacity,
         }, mtp_on);
         errdefer state.deinit();
-        var scratch = try round.Scratch.init(device, &c, prefillRows(&c), capacity);
+        var scratch = try round.Scratch.initEx(device, &c, prefillRowsEx(&c, graph.model.has_exl3), capacity, graph.model.has_exl3);
         errdefer scratch.deinit();
         const slots = try a.alloc(Slot, streams);
         errdefer a.free(slots);
@@ -234,40 +252,6 @@ pub const Metal = struct {
         m.a.destroy(m);
     }
 
-    // Calibrated exact BF16 + native MXFP4 verify costs (ms) for concurrent Mixer||MoE + speculative tree verify.
-    const mtp_window_costs = [_]lanes.config.Cost{
-        .{ .width = 1, .ms = 9.28 },
-        .{ .width = 2, .ms = 10.45 },
-        .{ .width = 3, .ms = 11.13 },
-        .{ .width = 4, .ms = 11.80 },
-        .{ .width = 5, .ms = 12.25 },
-        .{ .width = 6, .ms = 12.71 },
-        .{ .width = 8, .ms = 13.61 },
-        .{ .width = 12, .ms = 16.34 },
-        .{ .width = 16, .ms = 18.69 },
-    };
-    const flash_window_costs = [_]lanes.config.Cost{
-        .{ .width = 1, .ms = 29.70 },
-        .{ .width = 2, .ms = 33.55 },
-        .{ .width = 3, .ms = 36.40 },
-        .{ .width = 4, .ms = 39.00 },
-        .{ .width = 5, .ms = 41.20 },
-        .{ .width = 6, .ms = 43.30 },
-    };
-    const flash_lane_costs = [_]lanes.config.Cost{
-        .{ .width = 1, .ms = 29.70 },
-        .{ .width = 2, .ms = 33.55 },
-        .{ .width = 3, .ms = 36.40 },
-        .{ .width = 4, .ms = 39.00 },
-        .{ .width = 5, .ms = 41.20 },
-        .{ .width = 6, .ms = 43.30 },
-        .{ .width = 8, .ms = 47.20 },
-        .{ .width = 12, .ms = 58.00 },
-        .{ .width = 16, .ms = 70.80 },
-    };
-    const mtp_lane_costs = mtp_window_costs;
-    const mtp_prior = [_]f64{ 0.72, 0.56, 0.42, 0.30, 0.22, 0.16 };
-
     pub fn sharedBatchRows(logits_rows_max: u32) u32 {
         return @min(logits_rows_max, @as(u32, @intCast(window)));
     }
@@ -281,7 +265,12 @@ pub const Metal = struct {
     }
 
     pub fn modelFacts(hidden: u32, streams: u32, logits_rows_max: u32, use_mtp: bool) lanes.Model {
+        return modelFactsEx(hidden, streams, logits_rows_max, use_mtp, false);
+    }
+
+    pub fn modelFactsEx(hidden: u32, streams: u32, logits_rows_max: u32, use_mtp: bool, has_exl3: bool) lanes.Model {
         const is_large = (hidden >= 4096);
+        const is_flash_exl3 = is_large and has_exl3;
         const batch_rows = sharedBatchRows(logits_rows_max);
         if (use_mtp) {
             return .{
@@ -291,6 +280,7 @@ pub const Metal = struct {
                 .max_streams = streams,
                 .streams_exact = true,
                 .copy_drafts = true,
+                .root_copies = true,
                 .context_copies = true,
                 .copy_match = 6,
                 .mtp = true,
@@ -300,10 +290,10 @@ pub const Metal = struct {
                 .head_trees = false,
                 .shared_trees = false,
                 .drafts = 15,
-                .mtp_step_ms = if (is_large) 1.05 else 0.58,
-                .window_costs = if (is_large) &flash_window_costs else &mtp_window_costs,
-                .lane_costs = if (is_large) &flash_lane_costs else &mtp_lane_costs,
-                .draft_prior = &mtp_prior,
+                .mtp_step_ms = if (is_flash_exl3) 1.28 else if (is_large) 1.05 else 0.58,
+                .window_costs = if (is_flash_exl3) &costs.flash_exl3_window_costs else if (is_large) &costs.flash_window_costs else &costs.mtp_window_costs,
+                .lane_costs = if (is_flash_exl3) &costs.flash_exl3_lane_costs else if (is_large) &costs.flash_lane_costs else &costs.mtp_lane_costs,
+                .draft_prior = &costs.mtp_prior,
             };
         }
         return .{
@@ -314,11 +304,12 @@ pub const Metal = struct {
             .streams_exact = true,
             .shared_trees = false,
             .copy_drafts = true,
+            .root_copies = true,
         };
     }
 
     pub fn facts(m: *const Metal) lanes.Model {
-        return modelFacts(m.graph.c.hidden, @intCast(m.slots.len), m.scratch.logits_rows_max, m.use_mtp);
+        return modelFactsEx(m.graph.c.hidden, @intCast(m.slots.len), m.scratch.logits_rows_max, m.use_mtp, m.graph.model.has_exl3);
     }
 
     const vtable: be.Backend.VTable = .{
@@ -330,16 +321,16 @@ pub const Metal = struct {
         .prefill_features = backend_taps.prefillFeatures,
         .prompt_held = backend_taps.promptHeld,
         .reports_fill = true,
-        .first = first,
-        .first_masked = firstMasked,
-        .queue = queueOne,
-        .read = read,
+        .first = prefill_mod.first,
+        .first_masked = prefill_mod.firstMasked,
+        .queue = prefill_mod.queueOne,
+        .read = prefill_mod.read,
         .verify = verify,
         .keep = prefill_mod.keep,
         .draft = tree_mod.draft,
         .tree = tree_mod.treeFn,
-        .held = held,
-        .release = release,
+        .held = prefill_mod.held,
+        .release = prefill_mod.release,
     };
 
     pub fn backend(m: *Metal) be.Backend {
@@ -352,7 +343,7 @@ pub const Metal = struct {
     }
 
     pub fn tapCtx(m: *const Metal) ?taps_mod.TapCtx {
-        return if (m.taps) |*ts| ts.encodeCtx(m.k.lbf11.tap) else null;
+        return if (m.taps) |*ts| ts.encodeCtx(m.k.lbf11.tap, m.k.lbf11.tap_readout, m.raw_tap_readout) else null;
     }
 
     pub fn fromPtr(ptr: *anyopaque) *Metal {
@@ -411,7 +402,15 @@ pub const Metal = struct {
         return error.NoFreeNemochonkSlot;
     }
 
-    pub fn runTarget(m: *Metal, segments: []const round.Segment, ids: []const u32, logits_rows: u32) !void {
+    pub fn runTargetDraw(
+        m: *Metal,
+        segments: []const round.Segment,
+        ids: []const u32,
+        logits_rows: u32,
+        logits_only_argmax: bool,
+        sample_args: kernels.Lbf11SampleArgs,
+        draw_plan: ?*const draw32.Plan,
+    ) !void {
         try m.finishPendingDraft();
         try m.flushPendingCommit();
         for (ids) |id| if (id >= m.graph.c.vocab) return error.NemochonkTokenOutOfRange;
@@ -420,7 +419,25 @@ pub const Metal = struct {
         defer pool.pop();
         const cb = m.queue.commandBufferUnretained();
         const enc = cb.compute(.concurrent);
-        forward.encodeTarget(&m.graph.model, m.k, &m.state, &m.scratch, enc, .{ .logits_rows = logits_rows, .taps = m.tapCtx() });
+        forward.encodeTarget(&m.graph.model, m.k, &m.state, &m.scratch, enc, .{
+            .logits_rows = logits_rows,
+            .logits_only_argmax = logits_only_argmax,
+            .sample_args = sample_args,
+            .skip_argmax = (draw_plan != null),
+            .taps = m.tapCtx(),
+        });
+        if (draw_plan) |plan| {
+            draw32.encodeMaskAndDraw(
+                m.k,
+                enc,
+                m.scratch.ref("logits"),
+                m.scratch.ref("grammar_bits"),
+                m.scratch.ref("argmax_part"),
+                m.scratch.ref("tokens"),
+                plan,
+                m.graph.c.vocab,
+            );
+        }
         enc.end();
         cb.commit();
         cb.wait();
@@ -430,57 +447,23 @@ pub const Metal = struct {
         }
     }
 
+    pub fn runTarget(m: *Metal, segments: []const round.Segment, ids: []const u32, logits_rows: u32) !void {
+        return m.runTargetDraw(segments, ids, logits_rows, false, .{}, null);
+    }
+
     pub fn storeLast(m: *Metal, slot: u32, row: usize) void {
         const v = m.graph.c.vocab;
         @memcpy(m.logits(slot), m.scratch.logits.slice(f32, (row + 1) * v)[row * v ..][0..v]);
         m.slots[slot].last_argmax = m.scratch.tokens.slice(u32, row + 1)[row];
     }
 
-    fn answer(m: *Metal, token: u32) !u64 {
+    pub fn answer(m: *Metal, token: u32) !u64 {
         m.next = try std.math.add(u64, m.next, 1);
         m.answers[m.next % m.answers.len] = .{ .handle = m.next, .token = token };
         return m.next;
     }
 
-    fn first(ptr: *anyopaque, s: *lanes.Stream, pos: u64) !u64 {
-        return firstMasked(ptr, s, pos, &.{});
-    }
-
-    fn firstMasked(ptr: *anyopaque, s: *lanes.Stream, pos: u64, mask: []const u32) !u64 {
-        const m = fromPtr(ptr);
-        const slot = try m.find(s);
-        if (pos != m.state.streams[slot].pos) return error.NemochonkPosition;
-        return m.answer(try prefill_mod.draw(m, s, m.logits(slot), m.slots[slot].last_argmax, pos, mask));
-    }
-
-    fn queueOne(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, pos: u64) !u64 {
-        const m = fromPtr(ptr);
-        const slot = try m.find(s);
-        if (pos != @as(u64, m.state.streams[slot].pos) + 1) return error.NemochonkPosition;
-        const token = switch (feed) {
-            .value => |id| id,
-            .handle => |h| try read(ptr, h),
-        };
-        const prev_pos = m.state.streams[slot].pos;
-        try m.runTarget(&.{.{ .slot = slot, .rows = 1, .commit = true }}, &.{token}, 1);
-        m.storeLast(slot, 0);
-        if (m.taps) |*ts| ts.recordOne(slot, prev_pos);
-        if (m.use_mtp) {
-            const H: usize = m.graph.c.hidden;
-            @memcpy(m.hLastBytes(slot), m.scratch.h_final.slice(u8, H * 2));
-        }
-        m.state.advance(slot, 1, true, 1);
-        return m.answer(try prefill_mod.draw(m, s, m.logits(slot), m.slots[slot].last_argmax, pos, &.{}));
-    }
-
     pub fn readHandle(m: *Metal, handle: u64) !u32 {
-        const value = m.answers[handle % m.answers.len];
-        if (handle == 0 or value.handle != handle) return error.NemochonkStaleDraw;
-        return value.token;
-    }
-
-    fn read(ptr: *anyopaque, handle: u64) !u32 {
-        const m = fromPtr(ptr);
         const value = m.answers[handle % m.answers.len];
         if (handle == 0 or value.handle != handle) return error.NemochonkStaleDraw;
         return value.token;
@@ -490,7 +473,12 @@ pub const Metal = struct {
         const m = fromPtr(ptr);
         if (windows.len != out.len or windows.len > m.slots.len) return error.NemochonkWindow;
         if (windows.len == 1 and windows[0].rows() <= window) return tree_mod.verifyTree(m, windows[0], out[0]);
+        const tree_idx = try prefill_mod.findTreeWindow(windows);
         var segments: [8]round.Segment = undefined;
+        var lin_wins: [8]be.Window = undefined;
+        var lin_out: [8]be.Verified = undefined;
+        var seen: [8]u32 = undefined;
+        var n_lin: usize = 0;
         var ids: [gpu_rows]u32 = undefined;
         var total: usize = 0;
         const pipelined = blk: {
@@ -500,19 +488,23 @@ pub const Metal = struct {
             break :blk sl == pd.slot;
         };
         if (!pipelined) try m.finishPendingDraft();
-        for (windows, out, 0..) |w, o, i| {
+        for (windows, out, 0..) |w, o, idx| {
+            const slot = try m.find(w.stream);
+            for (seen[0..idx]) |s| if (s == slot) return error.NemochonkWindow;
+            seen[idx] = slot;
             const n = w.rows();
+            if (tree_idx != null and idx == tree_idx.?) {
+                if (n == 0 or n > window or o.sampled.len != n or o.drafts.len != n - 1 or w.positions.len != n) return error.NemochonkWindow;
+                continue;
+            }
             if (n > window or total + n > gpu_rows or total + n > m.scratch.logits_rows_max or o.sampled.len != n or o.drafts.len != n - 1 or w.positions.len != n)
                 return error.NemochonkWindow;
-            if (w.parents) |parents| {
-                if (parents.len != n) return error.NemochonkWindow;
-                for (parents, 0..) |p, row_i| if (p != @as(i32, @intCast(row_i)) - 1) return error.NemochonkWindow;
-            }
-            const slot = try m.find(w.stream);
             if (w.held > m.slots[slot].held_count) return error.NemochonkWindow;
-            for (segments[0..i]) |s| if (s.slot == slot) return error.NemochonkWindow;
             for (w.positions, 0..) |p, row| if (p != @as(u64, m.state.streams[slot].pos) + row + 1) return error.NemochonkPosition;
-            segments[i] = .{ .slot = slot, .rows = @intCast(n), .commit = false };
+            segments[n_lin] = .{ .slot = slot, .rows = @intCast(n), .commit = false };
+            lin_wins[n_lin] = w;
+            lin_out[n_lin] = o;
+            n_lin += 1;
             ids[total] = w.pending;
             if (!pipelined and w.held > 0) @memcpy(ids[total + 1 ..][0..w.held], m.slots[slot].held[0..w.held]);
             if (w.tokens.len > 0) @memcpy(ids[total + 1 + w.held ..][0..w.tokens.len], w.tokens);
@@ -520,77 +512,75 @@ pub const Metal = struct {
             m.slots[slot].first = total;
             m.slots[slot].verified = n;
             m.slots[slot].tree_verified = false;
+            m.slots[slot].held_is_tree = false;
             total += n;
         }
-        if (pipelined) {
-            const pd = m.pending_draft.?;
-            m.pending_draft = null;
-            defer if (pd.retained) mtl.objc.release(pd.cb.id);
-            if (ids[0] >= m.graph.c.vocab) return error.NemochonkTokenOutOfRange;
-            m.scratch.ids.slice(u32, 1)[0] = ids[0];
-            _ = try m.scratch.loadMeta(&m.state, segments[0..1]);
-            const pool = mtl.objc.Pool.push();
-            defer pool.pop();
-            const cb = m.queue.commandBufferUnretained();
-            cb.waitForEvent(m.draft_ev, pd.seq);
-            const enc = cb.compute(.concurrent);
-            forward.encodeTarget(&m.graph.model, m.k, &m.state, &m.scratch, enc, .{ .logits_rows = @intCast(total) });
-            enc.end();
-            cb.commit();
-            cb.wait();
-            if (pd.cb.failure() != null or cb.failure() != null) {
-                m.healthy.store(false, .release);
-                return error.NemochonkGpuFailed;
-            }
-            const drafted = m.scratch.ids.slice(u32, pd.depth + 1)[1 .. pd.depth + 1];
-            @memcpy(m.slots[pd.slot].held[0..pd.depth], drafted);
-        } else try m.runTarget(segments[0..windows.len], ids[0..total], @intCast(total));
+        if (n_lin > 0) {
+            const vocab = m.graph.c.vocab;
+            const words = draw32.maskWords(vocab);
+            const lw = lin_wins[0..n_lin];
+            const lo = lin_out[0..n_lin];
+            var gpu_done = false;
+            if (pipelined) {
+                const pd = m.pending_draft.?;
+                m.pending_draft = null;
+                defer if (pd.retained) mtl.objc.release(pd.cb.id);
+                if (ids[0] >= vocab) return error.NemochonkTokenOutOfRange;
+                m.scratch.ids.slice(u32, 1)[0] = ids[0];
+                _ = try m.scratch.loadMeta(&m.state, segments[0..1]);
+                const pool = mtl.objc.Pool.push();
+                defer pool.pop();
+                const cb = m.queue.commandBufferUnretained();
+                cb.waitForEvent(m.draft_ev, pd.seq);
+                const enc = cb.compute(.concurrent);
+                const argmax_only = draw32.isGreedy(lw[0].stream.sampling) and lw[0].masks.len == 0 and lo[0].rows.len == 0;
+                forward.encodeTarget(&m.graph.model, m.k, &m.state, &m.scratch, enc, .{ .logits_rows = @intCast(total), .logits_only_argmax = argmax_only });
+                enc.end();
+                cb.commit();
+                cb.wait();
+                if (pd.cb.failure() != null or cb.failure() != null) {
+                    m.healthy.store(false, .release);
+                    return error.NemochonkGpuFailed;
+                }
+                @memcpy(m.slots[pd.slot].held[0..pd.depth], m.scratch.ids.slice(u32, pd.depth + 1)[1 .. pd.depth + 1]);
+                gpu_done = argmax_only;
+            } else if (draw32.allGreedyUnmasked(lw, lo, vocab)) {
+                try m.runTargetDraw(segments[0..n_lin], ids[0..total], @intCast(total), true, .{}, null);
+                gpu_done = true;
+            } else if (draw32.canGpuDrawWindows(lw, lo)) {
+                const plan = draw32.Plan.initWindows(lw, vocab, m.scratch.grammar_bits.slice(u32, total * words));
+                try m.runTargetDraw(segments[0..n_lin], ids[0..total], @intCast(total), false, .{}, &plan);
+                gpu_done = true;
+            } else try m.runTarget(segments[0..n_lin], ids[0..total], @intCast(total));
 
-        const vocab = m.graph.c.vocab;
-        const H: usize = m.graph.c.hidden;
-        const all_logits = m.scratch.logits.slice(f32, total * vocab);
-        const all_toks = m.scratch.tokens.slice(u32, total);
-        const all_hf = m.scratch.h_final.slice(u8, total * H * 2);
-        const words = (vocab + 31) / 32;
+            const H: usize = m.graph.c.hidden;
+            const all_logits = if (gpu_done) &[_]f32{} else m.scratch.logits.slice(f32, total * vocab);
+            const all_toks = m.scratch.tokens.slice(u32, total);
+            const all_hf = m.scratch.h_final.slice(u8, total * H * 2);
 
-        for (windows, out, segments[0..windows.len]) |w, o, segment| {
-            const sl = segment.slot;
-            const rec = &m.slots[sl];
-            if (w.held > 0) @memcpy(o.drafts[0..w.held], rec.held[0..w.held]);
-            if (w.tokens.len > 0) @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
-            for (o.sampled, 0..) |*sampled, r| {
-                const row = rec.first + r;
-                const mask = if (w.masks.len >= (r + 1) * words) w.masks[r * words ..][0..words] else &.{};
-                sampled.* = try prefill_mod.draw(m, w.stream, all_logits[row * vocab ..][0..vocab], all_toks[row], w.positions[r], mask);
+            for (lw, lo, segments[0..n_lin]) |w, o, segment| {
+                const sl = segment.slot;
+                const rec = &m.slots[sl];
+                if (w.held > 0) @memcpy(o.drafts[0..w.held], rec.held[0..w.held]);
+                if (w.tokens.len > 0) @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
+                if (gpu_done) {
+                    @memcpy(o.sampled, all_toks[rec.first..][0..o.sampled.len]);
+                } else {
+                    for (o.sampled, 0..) |*sampled, r| {
+                        const row = rec.first + r;
+                        const mask = if (w.masks.len >= (r + 1) * words) w.masks[r * words ..][0..words] else &.{};
+                        sampled.* = try prefill_mod.draw(m, w.stream, all_logits[row * vocab ..][0..vocab], all_toks[row], w.positions[r], mask);
+                    }
+                }
+                if (m.taps) |*ts| ts.recordVerify(sl, rec.first, rec.start, @intCast(o.sampled.len));
+                if (m.use_mtp) {
+                    const n = o.sampled.len;
+                    const dst_base = @as(usize, sl) * window * H * 2;
+                    @memcpy(m.slot_verify_h.slice(u8, m.slots.len * window * H * 2)[dst_base .. dst_base + n * H * 2], all_hf[rec.first * H * 2 .. (rec.first + n) * H * 2]);
+                }
+                prefill_mod.windowPosition(&m.state, sl, rec.*, @intCast(o.sampled.len));
             }
-            if (m.taps) |*ts| ts.recordVerify(sl, rec.first, rec.start, @intCast(o.sampled.len));
-            // Save verify h_final rows for MTP sync in `draft()`!
-            if (m.use_mtp) {
-                const n = o.sampled.len;
-                const dst_base = @as(usize, sl) * window * H * 2;
-                const dst = m.slot_verify_h.slice(u8, m.slots.len * window * H * 2)[dst_base .. dst_base + n * H * 2];
-                @memcpy(dst, all_hf[rec.first * H * 2 .. (rec.first + n) * H * 2]);
-            }
-            prefill_mod.windowPosition(&m.state, sl, rec.*, @intCast(o.sampled.len));
         }
-    }
-
-    fn held(ptr: *anyopaque, s: *lanes.Stream, out: []u32) !void {
-        const m = fromPtr(ptr);
-        try m.finishPendingDraft();
-        const slot = try m.find(s);
-        if (out.len > m.slots[slot].held_count) return error.TooFewDrafts;
-        @memcpy(out, m.slots[slot].held[0..out.len]);
-    }
-
-    fn release(ptr: *anyopaque, s: *lanes.Stream) void {
-        const m = fromPtr(ptr);
-        defer if (m.on_release) |cb| cb.func(cb.ctx, s);
-        m.finishPendingDraft() catch {};
-        m.flushPendingCommit() catch {};
-        const slot = m.find(s) catch return;
-        if (m.taps) |*ts| ts.clearSlot(slot);
-        m.state.reset(slot);
-        prefill_mod.resetSlot(&m.slots[slot], null);
+        if (tree_idx) |ti| try tree_mod.verifyTree(m, windows[ti], out[ti]);
     }
 };

@@ -13,8 +13,8 @@ would like from the engine, with the bugs found on 1.0.7 and checked again on 1.
 ## Run it
 
 ```bash
-uv venv .venv && . .venv/bin/activate          # or python -m venv
-uv pip install -e '.[dev]'
+uv sync --frozen --extra dev                   # locked dependencies from uv.lock
+. .venv/bin/activate
 tensorfold-web                               # http://127.0.0.1:8090, opens the page
 tensorfold-web --mock-engine                 # without a model: a stand-in engine on port 8080
 tensorfold-web --engine-url http://engine.local:8080   # watch a TensorFold running elsewhere
@@ -35,6 +35,8 @@ TensorFold Web on 8090), then `npm run build` to refresh `tensorfold_web/ui_dist
   page. Conversations, Bench runs and usage are kept in SQLite under the user's config folder.
 - `ui/`: TypeScript, React and Vite, built to static files shipped inside the Python package.
 - `tests/`: pytest against a stand-in engine (`tensorfold_web/mock_engine.py`) that speaks the same HTTP as TensorFold.
+- `pocket/`: a separate demo page, outside the package, that runs a small model in the browser and checks its tokens
+  against the native server ([how to run it](pocket/README.md)).
 
 Sources follow CONTRIBUTING's 600-line limit. HTTP routes, engine control, benchmark modes, learning and reports are split by responsibility.
 
@@ -50,8 +52,7 @@ usual places):
 - `capabilities --json`: the families and formats it serves on this chip, the `serve` flags;
 - `info <model>`: a downloaded checkpoint's weights, memory floor and context;
 - `serve <model> --host … --port …` with `--context`, `--thinking`/`--no-thinking`, `--slide` for a copy that learns,
-  `--cortheon` when Settings' Web research is on (off by default), `--myelin` when Settings' Myelin kernel search is on
-  (off by default; see [Myelin in TensorFold Web](../docs/myelin-web.md)), and the API key through `TENSORFOLD_API_KEY` (never on the command line); the startup lines are read for the admitted
+  `--cortheon` when Settings' Web research is on (off by default), and the API key through `TENSORFOLD_API_KEY` (never on the command line); the startup lines are read for the admitted
   context, the load time and the CUDA sizing.
 
 Its HTTP API: `/health`, `/metrics`, `/v1/models`, `/v1/chat/completions` (streamed, with the `tensorfold` and

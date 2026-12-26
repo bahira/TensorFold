@@ -16,6 +16,8 @@ const Config = @import("config.zig").Config;
 pub const Kernels = struct {
     d: *const cuda.Driver,
     lane: *const cuda.qmmf.Lane,
+    bf16_prompt: ?*const cuda.qmmf.Lane = null,
+    bulk: ?*const @import("qmmf_bulk.zig").Bulk = null,
     norms: *const cuda.norms.Norms,
     mla: *const cuda.mla.Mla,
     attn: ?*const hca_cuda.Attn = null, // the HCA attention, not loaded where only DSA runs
@@ -25,7 +27,9 @@ pub const Kernels = struct {
     part: u64,
 
     pub fn mm(k: Kernels, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, out: cuda.qmmf.Out) !void {
-        try k.lane.matmulOut(s, x, ldx, m, w, y, out, k.part);
+        const lane = @import("qmmf_bf16.zig").laneFor(k.lane, k.bf16_prompt, m, w, out, ldx);
+        if (k.bulk) |b| return b.matmulOut(lane, s, x, ldx, m, w, y, out, k.part);
+        try lane.matmulOut(s, x, ldx, m, w, y, out, k.part);
     }
 
     /// Rows `height` of `width` bytes from src (pitch sp) to dst (pitch dp), on s.
@@ -485,6 +489,9 @@ pub fn denseRank(k: Kernels, s: cuda.Stream, c: *const Config, w: *const weights
 /// The latent MoE's modules: the routers' picks, the experts' plan and MXFP4 kernels, moe_glue's combine, TFQ v6's.
 pub const MoeKernels = struct { moe: *const moe_cuda.Moe, glue: *const cuda.moe_glue.MoeGlue, ex: cuda.experts.Grouped, plan: cuda.grouped.Router, tfq: ?*const cuda.tfq6.Kernels = null };
 
+/// TFQ v6 routed act between gate+up and down on A8 uses batch_a8 with X ahead for bf16, a8_32 or smem for fp32.
+pub const routed_act_fp32 = false;
+
 /// An MoE call's device rows for n rows (n x topk pairs), and host room for the picks.
 pub const MoeBufs = struct {
     logits: u64, // fp32 [n][2 x experts]
@@ -493,7 +500,7 @@ pub const MoeBufs = struct {
     own: u64, // i32 [pairs]: a rank's picks as its experts' ids, the others -1
     wm: u64, // fp32 [2][pairs]: each owner's weights, the other's slots 0
     lat: u64, // bf16 [n][latent]
-    up: u64, // bf16 [pairs][inter]
+    up: u64, // [pairs][inter], bf16 for MXFP4 and for TFQ v6 unless routed_act_fp32
     y: u64, // fp32 [pairs][latent]
     halves: u64, // fp32 [2][n][latent]: the owners' partials
     rsum: u64, // bf16 [n][latent]
@@ -516,13 +523,13 @@ pub fn moeShared(k: Kernels, x: MoeKernels, s: cuda.Stream, c: *const Config, w:
 }
 
 /// The pairs' experts [first, first + count) from `picks` (others skipped): SiTU's up and the fp32 down into b.y.
-fn routed(x: MoeKernels, s: cuda.Stream, c: *const Config, w: *const weights.Moe, first: usize, count: usize, picks: u64, b: MoeBufs, n: usize) !void {
+pub fn routed(x: MoeKernels, s: cuda.Stream, c: *const Config, w: *const weights.Moe, first: usize, count: usize, picks: u64, b: MoeBufs, n: usize) !void {
     const pairs = n * c.moe.topk;
     if (w.tfq6Part(first, count)) |l| {
-        // TFQ v6's SiTU is its softcap mode: the same terms on bf16 g and u; the activations bf16 between, as MXFP4's
+        // TFQ v6's softcap mode applies SiTU to bf16 g and u, then writes the routed act to b.up.
         const t = x.tfq orelse return error.NoTfq6Kernels;
         const m = c.moe;
-        return cuda.tfq6.moe_rt.launchMoe(t, s, l, b.lat, m.latent, picks, m.topk, b.y, m.topk, n, m.topk, .swiglu_softcap, @floatCast(c.situ_beta), @floatCast(c.situ_linear_beta), false, true, .{ .ptr = b.up, .elements = pairs * @as(usize, m.inter), .fp32 = false });
+        return cuda.tfq6.moe_rt.launchMoe(t, s, l, b.lat, m.latent, picks, m.topk, b.y, m.topk, n, m.topk, .swiglu_softcap, @floatCast(c.situ_beta), @floatCast(c.situ_linear_beta), false, true, .{ .ptr = b.up, .elements = pairs * @as(usize, m.inter), .fp32 = routed_act_fp32, .prompt32 = t.moe_prompt32 });
     }
     const view = w.view(c, first, count);
     const tile = cuda.experts.promptTile(.mxfp4);

@@ -64,7 +64,11 @@ pub fn Kernels(comptime metal: type) type {
                 const recur = metal.Pipeline.initOptional(device, lib, "qwen4_gdn_chunk_recur_nax", false) catch return null;
                 errdefer recur.deinit();
                 if (qkv.maxThreads() < 128 or wy.maxThreads() < 128 or recur.maxThreads() < 128) return null;
-                for ([_]usize{ 8192, 4096, 2048 }) |max_r| {
+                const max_rows_candidates = if (comptime @import("builtin").os.tag == .ios)
+                    [_]usize{ 256, 128 }
+                else
+                    [_]usize{ 8192, 4096, 2048 };
+                for (max_rows_candidates) |max_r| {
                     const max_nc: usize = max_r / 64;
                     const mat_b = values * max_r * 128 * 2;
                     const m_b = values * max_nc * 64 * 64 * 2;
@@ -92,6 +96,7 @@ pub fn Kernels(comptime metal: type) type {
         fast_norm_b4: ?metal.Pipeline = null,
         fast_batch_r1: ?metal.Pipeline = null,
         fast_batch_step: ?metal.Pipeline = null,
+        fast_small_rows: bool = false,
         chunk_nax: ?ChunkNax = null,
         keys: usize,
         values: usize,
@@ -130,48 +135,45 @@ pub fn Kernels(comptime metal: type) type {
                 if (fast_step) |p| p.deinit();
                 if (fast_r1) |p| p.deinit();
             }
-            if (control == .production and metal4) if (comptime @hasDecl(metal.Device, "tensorUnits")) if (device.tensorUnits()) {
+            const fast_small_rows = if (comptime @hasDecl(metal.Device, "tensorUnits")) metal4 and device.tensorUnits() else false;
+            if (control == .production) if (comptime @hasDecl(metal.Device, "tensorUnits")) {
                 if (metal.Library.fromSource(device, fast_source, metal.CompileOptions.mlx())) |flib| {
                     defer flib.deinit();
-                    if (metal.Pipeline.init(device, flib, "qwen4_gdn_step_r1_split", false)) |fr1| {
-                        errdefer fr1.deinit();
-                        if (metal.Pipeline.init(device, flib, "qwen4_gdn_step_split", false)) |fs| {
-                            errdefer fs.deinit();
-                            if (metal.Pipeline.init(device, flib, "qwen4_gdn_norm_gate", false)) |fn_p| {
-                                errdefer fn_p.deinit();
-                                if (metal.Pipeline.init(device, flib, "qwen4_gdn_norm_gate_b4", false)) |fn_b4| {
-                                    if (fr1.maxThreads() >= 512 and fs.maxThreads() >= 256 and fn_p.maxThreads() >= 32 and fn_b4.maxThreads() >= 128) {
-                                        fast_r1 = fr1;
-                                        fast_step = fs;
-                                        fast_norm = fn_p;
-                                        fast_norm_b4 = fn_b4;
-                                        if (metal.Pipeline.init(device, flib, "qwen4_gdn_batch_r1_split", false)) |p| {
-                                            if (p.maxThreads() >= 512) fast_batch_r1 = p else p.deinit();
+                    if (metal.Pipeline.init(device, flib, "qwen4_gdn_step_split", false)) |fs| {
+                        errdefer fs.deinit();
+                        if (metal.Pipeline.init(device, flib, "qwen4_gdn_norm_gate", false)) |fn_p| {
+                            errdefer fn_p.deinit();
+                            if (metal.Pipeline.init(device, flib, "qwen4_gdn_norm_gate_b4", false)) |fn_b4| {
+                                if (fs.maxThreads() >= 256 and fn_p.maxThreads() >= 32 and fn_b4.maxThreads() >= 128) {
+                                    fast_step = fs;
+                                    fast_norm = fn_p;
+                                    fast_norm_b4 = fn_b4;
+                                    if (fast_small_rows) {
+                                        if (metal.Pipeline.init(device, flib, "qwen4_gdn_step_r1_split", false)) |fr1| {
+                                            if (fr1.maxThreads() >= 512) fast_r1 = fr1 else fr1.deinit();
                                         } else |_| {}
                                         if (metal.Pipeline.init(device, flib, "qwen4_gdn_step_batch", false)) |p| {
                                             if (p.maxThreads() >= 256) fast_batch_step = p else p.deinit();
                                         } else |_| {}
-                                    } else {
-                                        fn_b4.deinit();
-                                        fn_p.deinit();
-                                        fs.deinit();
-                                        fr1.deinit();
                                     }
-                                } else |_| {
+                                    if (metal.Pipeline.init(device, flib, "qwen4_gdn_batch_r1_split", false)) |p| {
+                                        if (p.maxThreads() >= 512) fast_batch_r1 = p else p.deinit();
+                                    } else |_| {}
+                                } else {
+                                    fn_b4.deinit();
                                     fn_p.deinit();
                                     fs.deinit();
-                                    fr1.deinit();
                                 }
                             } else |_| {
+                                fn_p.deinit();
                                 fs.deinit();
-                                fr1.deinit();
                             }
-                        } else |_| fr1.deinit();
+                        } else |_| fs.deinit();
                     } else |_| {}
                 } else |_| {}
             };
             const chunk_nax = if (control == .production) ChunkNax.load(device, values, metal4) else null;
-            return .{ .device = device, .pipe = pipe, .fast_r1 = fast_r1, .fast_step = fast_step, .fast_norm = fast_norm, .fast_norm_b4 = fast_norm_b4, .fast_batch_r1 = fast_batch_r1, .fast_batch_step = fast_batch_step, .chunk_nax = chunk_nax, .keys = keys, .values = values, .gate = gate, .control = control };
+            return .{ .device = device, .pipe = pipe, .fast_r1 = fast_r1, .fast_step = fast_step, .fast_norm = fast_norm, .fast_norm_b4 = fast_norm_b4, .fast_batch_r1 = fast_batch_r1, .fast_batch_step = fast_batch_step, .fast_small_rows = fast_small_rows, .chunk_nax = chunk_nax, .keys = keys, .values = values, .gate = gate, .control = control };
         }
         pub fn supportsLastOnly(self: *const Self) bool {
             return self.fast_step != null and self.fast_norm != null;
@@ -388,7 +390,7 @@ pub fn Kernels(comptime metal: type) type {
                 encoder.barrier();
                 return;
             };
-            if (self.control == .production and p.rows > 1 and p.rows <= max_rows) if (self.fast_step) |fs| if (self.fast_norm) |fn_p| {
+            if (self.control == .production and p.rows > 1 and p.rows <= max_rows and (self.fast_small_rows or last_only)) if (self.fast_step) |fs| if (self.fast_norm) |fn_p| {
                 const args: FastArgs = .{
                     .nk = @intCast(self.keys),
                     .nv = @intCast(self.values),

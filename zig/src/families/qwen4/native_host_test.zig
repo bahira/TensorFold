@@ -47,6 +47,30 @@ const P = struct {
         live = null;
     }
 };
+test "Qwen4 DFlash2 startup: malformed prices and shared heads refuse before host allocation or queue creation" {
+    const H = @import("native_host.zig").Host(P, Api, L);
+    const o: Api.Open = .{ .dir = "missing-target", .model_type = "qwen4", .drafter = "missing-draft" };
+    const valid = "35,39,44,48,54,59,61,65,10.5";
+    var mem = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const opens = P.opens;
+    const Case = struct { raw: []const u8, shared: bool = false };
+    for ([_]Case{
+        .{ .raw = "" },                   .{ .raw = " 0" },                  .{ .raw = "1,2,3,4,5,6,7,8" },
+        .{ .raw = valid ++ "," },         .{ .raw = "nan,2,3,4,5,6,7,8,9" }, .{ .raw = "1,2,3,4,5,6,7,8,0" },
+        .{ .raw = "1,2,3,4,5,6,7,8,-1" }, .{ .raw = valid, .shared = true },
+    }) |case| {
+        var p: @import("config.zig").Problem = .{};
+        try t.expectError(error.UnsupportedQwen4, H.openWithDflash(mem.allocator(), t.io, o, &p, case.shared, case.raw));
+        try t.expect(std.mem.startsWith(u8, p.name(), "TF_QWEN4_DFLASH_PRICES_MS"));
+        try t.expect(!mem.has_induced_failure);
+        try t.expectEqual(0, mem.allocations);
+        try t.expectEqual(opens, P.opens);
+    }
+    var p: @import("config.zig").Problem = .{};
+    try t.expectError(error.OutOfMemory, H.openWithDflash(mem.allocator(), t.io, o, &p, false, valid));
+    try t.expect(mem.has_induced_failure);
+}
+
 test "Qwen4 native host: advertised capabilities, real shared host startup and failed-completion parent recovery" {
     var f = try fixture.Fixture.open();
     defer f.close();
@@ -56,9 +80,13 @@ test "Qwen4 native host: advertised capabilities, real shared host startup and f
     const H = @import("native_host.zig").Host(P, Api, L);
     var problem: @import("config.zig").Problem = .{};
     P.freed = 0;
-    const opened = try H.open(a, std.testing.io, .{ .dir = path, .model_type = "qwen4", .context = 32, .lanes = 2, .lanes_fixed = true, .prompt_cache_gib = 0 }, &problem);
+    const opened = try H.open(a, std.testing.io, .{ .dir = path, .model_type = "qwen4", .context = 32, .lanes = 2, .lanes_fixed = true, .prompt_cache_gib = 0, .decode_gap_ms = 250 }, &problem);
     const info = opened.engine.info();
     try t.expectEqualStrings("qwen4", info.name);
+    try t.expectEqual(@as(u32, 250), info.decode_gap_ms);
+    const estimate = info.stream_capacity orelse return error.NoCapacityEstimate;
+    try t.expectEqual(@as(u32, 128), estimate.ceiling);
+    for (estimate.streams) |n| try t.expect(n <= estimate.ceiling);
     try t.expectEqual(@as(u32, 2), info.lanes);
     try t.expect(!info.plain_only and !info.greedy_only and info.structures and info.loop_guard and info.answer_limit);
     try t.expectEqual(@as(u32, 16), info.prefill_step);
@@ -109,6 +137,12 @@ const PV = struct {
     pub fn visionBytes(_: *Self, _: std.mem.Allocator, _: std.Io, _: []const u8, _: usize, _: usize, _: Api.VisionOpen, _: *@import("config.zig").Problem) !u64 {
         return 0;
     }
+    pub fn decisionBytes(_: std.mem.Allocator, _: std.Io, o: Api.Open, _: usize, _: bool) !u64 {
+        return if (o.vision == null) 1 else 0;
+    }
+    pub fn attachDecision(_: *Self, _: std.mem.Allocator, _: std.Io, _: anytype, _: *Engine, _: anytype, _: bool) !void {
+        return error.IncompatibleClefPrecision;
+    }
     pub fn openVision(_: *Self, _: std.mem.Allocator, _: std.Io, _: []const u8, _: usize, _: usize, _: Api.VisionOpen, _: *@import("config.zig").Problem) !*Vision {
         return error.PlantedVision;
     }
@@ -123,6 +157,20 @@ const PV = struct {
         live = null;
     }
 };
+
+test "Qwen4 native host: failed decision attachment releases the adapter before retry" {
+    var f = try fixture.Fixture.open();
+    defer f.close();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{f.tmp.sub_path});
+    defer a.free(path);
+    const H = @import("native_host.zig").Host(PV, Api, L);
+    const o: Api.Open = .{ .dir = path, .model_type = "qwen4", .context = 32, .lanes = 1, .lanes_fixed = true, .prompt_cache_gib = 0 };
+    for (0..2) |_| {
+        var problem: @import("config.zig").Problem = .{};
+        try t.expectError(error.IncompatibleClefPrecision, H.open(a, std.testing.io, o, &problem));
+        try t.expect(PV.live == null);
+    }
+}
 
 test "Qwen4 native host: a failed vision open leaves initialized cleanup state" {
     var f = try fixture.Fixture.open();

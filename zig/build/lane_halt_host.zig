@@ -2,6 +2,8 @@
 const std = @import("std");
 
 pub fn steps(b: *std.Build) void {
+    const packed_tests = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/packed_prompt_index_test.zig"), .target = b.graph.host, .optimize = .ReleaseSafe });
+    b.step("test-packed-prompt-lookup-host", "Exact packed prompt lookup, allocation rollback and one-million-token footprint").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = packed_tests, .filters = &.{"packed prompt lookup:"} })).step);
     @import("draft_hint_host.zig").steps(b);
     const lanes = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });
     b.step("test-first-draw-ownership-host", "First-token handles drain on forced admission and failure unwind").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{ "first draw ownership:", "open_first_test" } })).step);
@@ -32,6 +34,7 @@ pub fn steps(b: *std.Build) void {
     const warm = b.createModule(.{ .root_source_file = b.path("zig/src/native/planned_warm.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "lanes", .module = lanes }, .{ .name = "engine_api", .module = api } } });
     b.step("test-metal-planned-warm-host", "Planned cache warm policy and unchanged normal marks without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = warm })).step);
     const interrupted = b.createModule(.{ .root_source_file = b.path("zig/src/core/lane_host_interrupted_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = lanes }} });
+    b.step("test-preempt-prefill-host", "Retain completed prefill without a backend cancellation hook").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = interrupted, .filters = &.{"preempt prefill:"} })).step);
     b.step("test-lane-interrupted-host", "Interrupted prompt retention and clean retries without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = interrupted, .filters = &.{"interrupted prefill:"} })).step);
     const seeds = b.addOptions(); // -Dexplore-seeds=N sweeps N schedules; -Dexplore-seed=S replays one
     seeds.addOption(u32, "seeds", b.option(u32, "explore-seeds", "Schedules test-lane-explore-host runs a scenario") orelse 200);
@@ -41,6 +44,11 @@ pub fn steps(b: *std.Build) void {
     explore.addOptions("explore_options", seeds);
     b.step("test-lane-explore-host", "Lane host invariants under seeded arrivals, cancels, room and pressure, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = explore, .filters = &.{"explore:"} })).step);
     b.step("test-lanes-sampler-launch-host", "A Metal sampler launch of many rows binds each row's one-row bytes, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{"sampler launch:"} })).step);
+    const forced_room = b.step("test-forced-room-host", "#11470: forced closes stay within the context window, in Debug and ReleaseSafe");
+    for ([_]std.builtin.OptimizeMode{ .debug, .ReleaseSafe }) |mode| {
+        const m = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = b.graph.host, .optimize = mode, .link_libc = true });
+        forced_room.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"forced room:"} })).step);
+    }
     b.step("test-forced-drain-host", "Forced think and loop closes read the queued draws they replace, past a 64-draw ring, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{"forced drain:"} })).step);
     b.step("test-lanes-stage-host", "Pipelined shared rounds on a fake two-stage target: k = 1 today's rounds, drains first").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{"stage rounds:"} })).step);
     b.step("test-shared-reprobe-host", "Zero-grant shared streams re-probe with backoff, keep the floor, and fail by name").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{"shared re-probe:"} })).step);
@@ -58,6 +66,12 @@ pub fn steps(b: *std.Build) void {
     @import("unbounded_core_host.zig").steps(b, lanes, api);
     const lane_api = b.step("test-lane-api-host", "Shared lane host and engine API CPU regressions");
     _ = @import("shard_helper.zig").attach(b, lane_api, b.addTest(.{ .root_module = api }), 4);
+    const warm_cache = b.step("test-lane-cache-warm-host", "Idle warming preserves foreground cache states in Debug and ReleaseSafe");
+    for ([_]std.builtin.OptimizeMode{ .debug, .ReleaseSafe }) |mode| {
+        const warm_lanes = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = b.graph.host, .optimize = mode, .link_libc = true });
+        const warm_api = b.createModule(.{ .root_source_file = b.path("zig/src/core/engine_api.zig"), .target = b.graph.host, .optimize = mode, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = warm_lanes }} });
+        warm_cache.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = warm_api, .filters = &.{ "warm cache:", "idle-only warm:", "queued cache: progress", "lane_host_warm_test", "cache info:" } })).step);
+    }
     b.step("test-drafter-shared-prices-host", "Legacy drafter prices and explicitly measured shared rounds through the real configuration").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{"drafter shared prices:"} })).step);
     b.step("test-shared-price-learning-host", "Independent plain prices and signed row learning together without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{ "shared combined prices:", "shared price modes:" } })).step);
     b.step("test-hold-pass-host", "A drafter's timed hold pass priced against copy rounds under a legacy cap, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{"hold pass:"} })).step);

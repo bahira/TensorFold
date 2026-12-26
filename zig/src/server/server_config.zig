@@ -37,7 +37,8 @@ pub const Config = struct {
     /// --loop-guard-stop: a guarded reply ends where the guard fires, with a loop error and no answer or calls.
     loop_stop: bool = false,
     tool_think_close: bool = false,
-    responses_strict: bool = false, // --tool-think-close: a required or named call closes thinking in time
+    usage_spec: bool = false, // --usage-spec: usage.spec counters when a reply drafted
+    responses_strict: bool = false, // --responses-strict: a required or named call closes thinking in time
     keep_warm_s: i64 = 900, // seconds the idle keepalive runs after the last request ends (0: off)
     /// Seconds of idle past the last request before the engine closes; the next request reloads it (0: never).
     idle_unload_s: i64 = 0,
@@ -88,6 +89,8 @@ pub const Config = struct {
     slide_forget_fail: u32 = 0, // a fact a delete fails to check, to test its put-back (0: none; test-hook builds)
     /// --cortheon: Cortheon's program and server-run web research for chat requests; off changes no reply.
     cortheon: bool = false,
+    /// --allow-myelin-install: opt in to POST /v1/myelin/install (disabled by default even with --myelin).
+    allow_myelin_install: bool = false,
     /// BRAVE_SEARCH_API_KEY: Cortheon searches through Brave instead of DuckDuckGo.
     cortheon_search_key: ?[]const u8 = null,
     /// --learn-conversations: /v1/imprint answers; without it each of its routes refuses and names the flag.
@@ -97,12 +100,17 @@ pub const Config = struct {
     confidential: bool = false, // --confidential: Responses are stateless, nothing kept for a later read
     /// --confidential-keep-seconds: the most a request's ``keep_seconds`` may ask (0: the field is refused).
     confidential_keep_seconds: u32 = 0,
+    /// --dsv41-assets, --dsv41-engram-dir and --experimental (cli_dsv41.zig): the engine's start-up inputs as flags
+    dsv41_assets: ?[]const u8 = null,
+    dsv41_engram_dir: ?[]const u8 = null,
+    experimental: ?[]const u8 = null,
     timeouts: http_conn.Timeouts = .{},
     max_connections: u32 = @import("http_admission.zig").default_limit,
     /// --max-connections-per-address, --trusted-proxy: one address's share from three quarters full.
     peering: @import("http_admission.zig").Peering = .{},
     /// --max-inflight, --max-inflight-per-key, --requests-per-second, --request-burst; all zero: no admission.
     admission: @import("request_admission.zig").Limits = .{},
+    queue_depth: ?u32 = null, // --queue-depth: requests past the lanes before 429, in force as max_inflight
     /// The open /health names these after its other keys; empty fields are left out.
     identity: Identity = .{},
     /// The process environment GET /v1/benchmark/manifest reads (revision and the hardware probe); null: none.

@@ -279,8 +279,8 @@ test "Kimi and DeepSeek-V4.1 MXFP4 experts share core/fp4_e8m0.h and core/mxfp4_
 test "Idol VAE encoder and MOSS-Image decoder share core/flux2_vae.metal kernels" {
     const sources = @import("sources.zig");
     const core = @embedFile("core/flux2_vae.metal");
-    const iv_raw = @embedFile("idol_vae.metal");
-    const md_raw = @embedFile("moss_image_decoder.metal");
+    const iv_raw = @embedFile("idol/vae.metal");
+    const md_raw = @embedFile("moss_image/decoder.metal");
 
     for ([_][]const u8{
         "[[kernel]] void TF_VAE_CONV(",
@@ -367,4 +367,46 @@ test "MiniMax-M3 and Ricursive DFlash2 drafters share core/dflash2.metal kernels
     }) |anchor| {
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sources.ricursive_dflash2, anchor));
     }
+}
+
+test "GLM KDA window and parts share glm_kda_common.metal helpers" {
+    const sources = @import("sources.zig");
+    const common = @embedFile("glm/kda_common.metal");
+    const win_raw = @embedFile("glm/kda_window.metal");
+    const parts_raw = @embedFile("glm/kda_parts.metal");
+
+    for ([_][]const u8{
+        "#define GLM_KDA_LOAD_STATE(",
+        "#define GLM_KDA_STORE_STATE(",
+        "#define GLM_KDA_WRITE_CS_OUT(",
+        "#define GLM_KDA_PROJ_VAL(",
+        "#define GLM_KDA_DECAY(",
+        "#define GLM_KDA_CONV_SILU(",
+        "#define GLM_KDA_NORM_QK_ROW(",
+        "#define GLM_KDA_APPLY_QK_NORM(",
+        "#define GLM_KDA_RECURRENCE_COL(",
+        "#define GLM_KDA_OUT_GATE(",
+    }) |macro| {
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, common, macro));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sources.glm_kda_window, macro));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, sources.glm_kda_parts, macro));
+    }
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, win_raw, "quad_dot<"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, parts_raw, "quad_dot<"));
+    try std.testing.expect(std.mem.indexOf(u8, win_raw, "P[(size_t)(r0 + (int)tid) * PS + BO + h]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, parts_raw, "const uint dv0 = part * (uint)DV;") != null);
+}
+
+test "Gemma 4 fused lane projection folds into core without duplicate file" {
+    const core_lane = @embedFile("core/lane_projection.metal");
+    for ([_][]const u8{
+        "#ifdef TF_FUSED",
+        "#ifdef TF_EPILOGUE",
+        "#ifndef TF_TPT",
+        "#if TF_INLINE_SUMS",
+        "#if TF_ROW_BLOCKS",
+    }) |tok| {
+        try std.testing.expect(std.mem.indexOf(u8, core_lane, tok) != null);
+    }
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, "zig/kernels/metal/gemma4/lane_projection.metal", .{}));
 }

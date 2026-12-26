@@ -43,10 +43,14 @@ pub const Args = struct {
     // Kept prompt states' budget: 0 disables them; null uses RAM left after loading.
     prompt_cache_gib: ?f64 = null,
     ssd_experts_gib: ?f64 = null,
+    moe_top_k: ?i64 = null,
     ple_on_ssd: bool = false,
     fsr_trace: ?[]const u8 = null,
     // Reply share x: prompt owes 1 - x; null uses environment time share only.
     decode_share: ?f64 = null,
+    decode_gap_ms: u32 = 0, // --decode-gap: a long prompt's chunks yield to decoders within this (0: off)
+    queue_depth: ?u32 = null, // --queue-depth: requests waiting past the lanes before 429 (null: unbounded)
+    max_inflight_set: bool = false, // --max-inflight was given, 0 (no cap) included: --queue-depth leaves it alone
     prompt_cache_over_cap: bool = false, // a --prompt-cache-gib past that is kept, not refused
     learn: bool = false, // keep shared prompt states on disk (--learn-dir: where; it implies --learn)
     learn_dir: ?[]const u8 = null,
@@ -79,6 +83,7 @@ pub const Args = struct {
     loop_guard_stop: bool = false, // the reply ends where the loop guard fires (implies --loop-guard)
     tool_think_close: bool = false,
     responses_strict: bool = false, // a required or named tool call closes thinking in time for the call
+    usage_spec: bool = false, // usage.spec: a drafted reply's draft counters inside its OpenAI usage
     no_drafts: bool = false,
     no_pull: bool = false, // --no-pull: refuse uncached Hugging Face repo ids instead of pulling automatically
     auto_fit: bool = false, // --auto-fit: the `tensorfold fit` contract before the load (cli.zig's fit, opt-in)
@@ -131,6 +136,10 @@ pub const Args = struct {
     master: []const u8 = "",
     master_port: u16 = 29551,
     policy: []const u8 = "", // every --policy joined by commas
+    // DeepSeek-V4.1's start-up inputs (cli_dsv41.zig): each also sets the setting its engine reads
+    dsv41_assets: ?[]const u8 = null,
+    dsv41_engram_dir: ?[]const u8 = null,
+    experimental: ?[]const u8 = null,
     execution_witness: bool = false, // a read-scoped snapshot of the engine, binary, text and settings that serve
     confidential: bool = false, // refuse every setting that keeps or exposes request content (confidential.zig)
     confidential_keep_seconds: i64 = 0, // with --confidential: the most a request's keep_seconds may ask
@@ -157,6 +166,8 @@ pub const Args = struct {
     myelin_cache_dir: ?[]const u8 = null, // --myelin-cache-dir: persisted evolved schedule directory
     myelin_no_cache: bool = false, // --myelin-no-cache: start cold without reading or writing disk cache
     myelin_day0: bool = false, // --myelin-day0: Day-0 for a model type no Metal engine claims (off: main's refusal)
+    allow_myelin_install: bool = false, // --allow-myelin-install: opt in to POST /v1/myelin/install (off by default)
+    auto_serve_tuner: api.AutoServeMode = .off, // --auto-serve-tuner: off|shadow|canary (opt-in closed-loop tuner)
 
     /// Whether `--allow-switch` was given at all: its presence publishes `POST /v1/switch`, its values where it may go.
     pub fn switching(a: Args) bool {

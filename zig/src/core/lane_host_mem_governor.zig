@@ -42,7 +42,7 @@ fn shedStore(h: *LaneHost, store: *@import("prompt_cache.zig").Store, stage: mg.
     store.hold = stage != .normal;
     if (!store.hold) return;
     while (telemetry.pressureBps() > target) {
-        const removed = @import("prompt_cache_shed.zig").shed(store, 0);
+        const removed = @import("prompt_cache_shed.zig").shedOne(store, 0);
         telemetry.* = measure(h, telemetry.total_budget_bytes);
         if (!removed) break;
     }
@@ -59,7 +59,7 @@ pub inline fn held(h: *LaneHost) bool {
     if (!holds(h)) return false;
     h.lock();
     defer h.unlock();
-    const quiet = h.core.activeCount() == 0 and h.cancels.items.len == 0 and !@import("lane_host_memory.zig").runnable(h);
+    const quiet = h.core.activeCount() == 0 and !@import("lane_host_end.zig").hasPendingCancels(h) and !@import("lane_host_memory.zig").runnable(h);
     if (quiet and !h.closing.load(.acquire))
         h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
     return true;

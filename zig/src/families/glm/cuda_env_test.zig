@@ -22,11 +22,11 @@ const switches = [_]Name{
     .{ .name = "TF_GLM_PDL", .default = true },
     .{ .name = "TF_GLM_PROMPT_STEPS", .default = true },
     .{ .name = "TF_GLM_PROMPT_MANY" },
-    .{ .name = "TF_GLM_MULTI_FILL" },
+    .{ .name = "TF_GLM_MULTI_FILL", .default = true },
     .{ .name = "TF_GLM_SHARED", .default = true },
     .{ .name = "TF_GLM_DSEL", .default = true },
     .{ .name = "TF_GLM_GRAPHS" },
-    .{ .name = "TF_GLM_INDEX_SHARE" },
+    .{ .name = "TF_GLM_INDEX_SHARE", .default = true },
     .{ .name = "TF_GLM_INDEX_NAN" },
     .{ .name = "TF_GLM_DSCORES", .default = true },
     .{ .name = "TF_GLM_GATHER_POST", .default = true },
@@ -39,7 +39,7 @@ const switches = [_]Name{
     .{ .name = "TF_GLM_DSA_COLUMNS" },
     .{ .name = "TF_GLM_TFQ3_GROUPED_MOE" },
 };
-const counts = [_][:0]const u8{ "TF_GLM_DFLASH2_LOG", "TF_GLM_DFLASH_MAX_CTX" };
+const counts = [_][:0]const u8{ "TF_GLM_DFLASH2_LOG", "TF_GLM_DFLASH_MAX_CTX", "TF_GLM_OVN_MLA_FUSEMERGE" };
 const reals = [_][:0]const u8{"TF_GLM_DRAFT_CONFIDENCE"};
 /// The drafter's opt-in knobs: a weight from 0, a signed weight, a temperature above 0 and a table of chain cuts.
 const draft_knobs = [_][:0]const u8{ "TF_GLM_DRAFT_NOISE", "TF_GLM_DRAFT_EDGE", "TF_GLM_DRAFT_BETA", "TF_GLM_DRAFT_CUTS" };

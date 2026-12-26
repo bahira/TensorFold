@@ -8,7 +8,7 @@ const affine = @import("../src/core/affine_mm.zig");
 pub fn add(s: *Set, device: mtl.Device) !void {
     const fitq_options = mtl.CompileOptions{ .language = mtl.types.languageVersion(3, 2), .math_functions = .precise };
     try s.addFrom("core", "fitq", &.{ ks.core_fitq_dequant, ks.core_fitq_rot_gemv }, ks.core_fitq_rot_gemv, fitq_options);
-    inline for (.{ "core_row_projection", "core_gguf_row_projection", "core_exl3_projection", "core_exl3_fast", "core_exl3_fast_decode", "core_exlr8_projection", "core_exlr8_dense", "core_tfq5_moe", "core_pair", "core_pair_rows", "core_lane_order", "core_deltanet", "core_block_rows", "core_moe_sigmoid", "core_row_glue", "core_nvfp4_round", "core_simd_qmm", "core_simd_qmm_bits", "core_grammar_mask", "core_wsp_readout", "lbf11_pack", "lbf11_gemv" }) |name|
+    inline for (.{ "core_row_projection", "core_gguf_row_projection", "core_exl3_projection", "core_exl3_fast", "core_exl3_fast_decode", "core_exlr8_projection", "core_exlr8_dense", "core_tfq5_moe", "core_tfq5_moe_grouped", "core_pair", "core_pair_rows", "core_lane_order", "core_deltanet", "core_block_rows", "core_moe_sigmoid", "core_row_glue", "core_nvfp4_round", "core_entropy_weight_decode", "core_simd_qmm", "core_simd_qmm_bits", "core_grammar_mask", "core_wsp_readout", "lbf11_pack", "lbf11_gemv" }) |name|
         try s.raw("core", name, @field(ks, name));
     // Kolibri 1.1's selection compiles after the NVFP4 round's functions, as its loader builds it
     try s.rawFrom("core", "core_sparse_rows", &.{ ks.core_nvfp4_round, ks.core_sparse_rows }, try @import("../src/core/sparse_rows_metal.zig").source(s.a, 0));
@@ -27,6 +27,7 @@ pub fn add(s: *Set, device: mtl.Device) !void {
     try s.fragmentsFrom("core", "exlr8-prompt", &.{ ks.core_exlr8_projection, ks.core_exlr8_prompt }, ks.core_exlr8_projection ++ ks.core_exlr8_prompt);
     try s.fragmentsFrom("core", "exlr8-dense-prompt", &.{ ks.core_exlr8_dense, ks.core_exlr8_dense_prompt }, ks.core_exlr8_dense ++ ks.core_exlr8_dense_prompt);
     try s.raw("core", "exl3-nax", ks.core_exl3_nax);
+    try s.raw("core", "exl3-nax-int8", ks.core_exl3_nax_int8);
     try s.raw("core", "exl3-dequant", ks.core_exl3_dequant);
     try s.raw("core", "exl3-small-m", ks.core_exl3_small_m);
     try s.raw("core", "exl3-tensorops-dense", ks.core_exl3_tensorops_dense);
