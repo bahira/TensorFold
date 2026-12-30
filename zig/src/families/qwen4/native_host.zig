@@ -143,6 +143,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             else
                 null;
             if (@import("ssd_sparse_state.zig").liveRefusalStatic()) |why| return p.reject(why);
+            if (@import("ssd_sparse_state.zig").liveCompactRawRefusalStatic()) |why| return p.reject(why);
             if (!recover()) return error.Qwen4RetainedOwner;
             const h = try a.create(Self);
             h.* = .{ .a = a, .io = io };
