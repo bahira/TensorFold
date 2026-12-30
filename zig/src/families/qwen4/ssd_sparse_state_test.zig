@@ -565,8 +565,8 @@ test "Qwen4 SSD sparse state: compact tail-only fails closed on flag, length, ov
     defer freeLayerBufs(a, &dest_idx, &dest_pool);
     try t.expectError(error.SectionCrcMismatch, sss.restoreInto(true, bad_tail, id, &test_specs, dest_base, &dest_idx, &dest_pool));
     for (dest_base) |b| try t.expectEqual(@as(u8, 0xcd), b);
-    const huge: sss.LayerSpec = .{ .layer_index = 0, .index_heads = 1, .index_dim = std.math.maxInt(u32), .index_budget = 8, .index_ratio = 8 };
-    try t.expectError(error.DimensionOverflow, huge.expectedCompactIndexTailBytes(7));
+    const huge: sss.LayerSpec = .{ .layer_index = 0, .index_heads = 1, .index_dim = std.math.maxInt(u32), .index_budget = std.math.maxInt(u32), .index_ratio = std.math.maxInt(u32) };
+    try t.expectError(error.DimensionOverflow, huge.expectedCompactIndexTailBytes(std.math.maxInt(u32) - 1));
     try t.expectError(error.DimensionOverflow, huge.compactRawRingBytes(std.math.maxInt(u32)));
     const CompactFixture = struct {
         raw: ?[]const u8,
