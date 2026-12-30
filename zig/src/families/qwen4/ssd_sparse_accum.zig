@@ -5,6 +5,7 @@ const sss = @import("ssd_sparse_state.zig");
 /// Incremental multi-chunk sparse-index state builder producing byte-identical buffers for any chunking split.
 pub const ChunkedAccumulator = struct {
     spec: sss.LayerSpec,
+    compact_tail_only: bool = false,
     index_rows: std.ArrayList(u8) = .empty,
     pooled_rows: std.ArrayList(u8) = .empty,
     pending_raw: std.ArrayList(u8) = .empty,
@@ -28,7 +29,9 @@ pub const ChunkedAccumulator = struct {
         const need = std.math.mul(usize, chunk_tokens, row_bytes) catch return error.DimensionOverflow;
         if (chunk_index_bf16.len != need) return error.LengthMismatch;
         self.tokens = std.math.add(u32, self.tokens, chunk_tokens) catch return error.DimensionOverflow;
-        self.index_rows.appendSlice(a, chunk_index_bf16) catch return error.OutOfMemory;
+        if (!self.compact_tail_only) {
+            self.index_rows.appendSlice(a, chunk_index_bf16) catch return error.OutOfMemory;
+        }
         self.pending_raw.appendSlice(a, chunk_index_bf16) catch return error.OutOfMemory;
 
         const block_bytes = std.math.mul(usize, self.spec.index_ratio, row_bytes) catch return error.DimensionOverflow;
@@ -50,7 +53,7 @@ pub const ChunkedAccumulator = struct {
     pub fn view(self: *const ChunkedAccumulator) sss.LayerState {
         return .{
             .spec = self.spec,
-            .index_bytes = self.index_rows.items,
+            .index_bytes = if (self.compact_tail_only) self.pending_raw.items else self.index_rows.items,
             .pooled_bytes = self.pooled_rows.items,
         };
     }

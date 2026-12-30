@@ -33,14 +33,13 @@ fn makeLayerIndexBf16(a: std.mem.Allocator, layer_id: u32, tokens: u32, dim: u32
     return buf;
 }
 
-fn buildAccumulated(
-    a: std.mem.Allocator,
-    raw_layers: []const []const u8,
-    tokens: u32,
-    chunks: []const u32,
-) ![]sss.ChunkedAccumulator {
+fn buildAccumulated(a: std.mem.Allocator, raw_layers: []const []const u8, tokens: u32, chunks: []const u32) ![]sss.ChunkedAccumulator {
+    return buildAccumulatedMode(a, raw_layers, tokens, chunks, false);
+}
+
+fn buildAccumulatedMode(a: std.mem.Allocator, raw_layers: []const []const u8, tokens: u32, chunks: []const u32, compact_tail_only: bool) ![]sss.ChunkedAccumulator {
     const accs = try a.alloc(sss.ChunkedAccumulator, test_specs.len);
-    for (accs, test_specs) |*acc, spec| acc.* = .{ .spec = spec };
+    for (accs, test_specs) |*acc, spec| acc.* = .{ .spec = spec, .compact_tail_only = compact_tail_only };
     errdefer {
         for (accs) |*acc| acc.deinit(a);
         a.free(accs);
@@ -439,6 +438,155 @@ test "Qwen4 SSD sparse state: TF_QWEN4_SSD_SPARSE_STATE is strict default-off an
             const why = (try env.refusal(a, Fixture{ .raw = raw }, flags)).?;
             defer a.free(why);
             try t.expect(std.mem.indexOf(u8, why, sss.env_name) != null);
+        }
+    }
+}
+
+fn freeAccs(a: std.mem.Allocator, accs: []sss.ChunkedAccumulator) void {
+    for (accs) |*acc| acc.deinit(a);
+    a.free(accs);
+}
+
+fn freeLayerBufs(a: std.mem.Allocator, idx: []const []u8, pool: []const []u8) void {
+    for (idx, pool) |i_buf, p_buf| {
+        a.free(i_buf);
+        a.free(p_buf);
+    }
+}
+
+test "Qwen4 SSD sparse state: compact tail-only parity, zero-tail boundary, and 1M-ctx sizing" {
+    const a = t.allocator;
+    const base = try makeBaseImage(a, 512);
+    defer a.free(base);
+    const cflags = sss.flag_has_pooled | sss.flag_chunked_assembly | sss.flag_compact_tail_only;
+    for ([_]u32{ 1030, 64 }) |tokens| {
+        var raw_layers: [test_specs.len][]u8 = undefined;
+        for (test_specs, 0..) |spec, i| raw_layers[i] = try makeLayerIndexBf16(a, spec.layer_index, tokens, spec.index_dim);
+        defer for (raw_layers) |buf| a.free(buf);
+        const full = try buildAccumulated(a, &raw_layers, tokens, &.{tokens});
+        defer freeAccs(a, full);
+        const compact_ref = try buildAccumulatedMode(a, &raw_layers, tokens, &.{tokens}, true);
+        defer freeAccs(a, compact_ref);
+        var ref_views: [test_specs.len]sss.LayerState = undefined;
+        for (compact_ref, full, 0..) |*cacc, *facc, i| {
+            try t.expectEqual(@as(usize, 0), cacc.index_rows.items.len);
+            ref_views[i] = cacc.view();
+            const fview = facc.view();
+            const want_tail: usize = @intCast(try cacc.spec.expectedCompactIndexTailBytes(tokens));
+            try t.expectEqual(want_tail, ref_views[i].index_bytes.len);
+            try t.expectEqualSlices(u8, fview.pooled_bytes, ref_views[i].pooled_bytes);
+            try t.expectEqualSlices(u8, fview.index_bytes[fview.index_bytes.len - want_tail ..], ref_views[i].index_bytes);
+        }
+        const id = makeIdentity(tokens, 256);
+        const enc_ref = try sss.encodeImage(a, true, base, id, &ref_views, cflags);
+        defer a.free(enc_ref);
+        for ([_][]const u32{ &.{ 256, 256, 256, 256, 6 }, &.{ 17, 63, 257, 511, 182 } }) |sched| {
+            const c = try buildAccumulatedMode(a, &raw_layers, tokens, sched, true);
+            defer freeAccs(a, c);
+            var cviews: [test_specs.len]sss.LayerState = undefined;
+            for (c, 0..) |*acc, i| cviews[i] = acc.view();
+            const enc = try sss.encodeImage(a, true, base, id, &cviews, cflags);
+            defer a.free(enc);
+            try t.expectEqualSlices(u8, enc_ref, enc);
+        }
+        var dec = try sss.decodeImage(a, true, enc_ref, id, &test_specs);
+        defer dec.deinit(a);
+        try t.expectEqual(cflags, dec.flags);
+        const dest_base = try a.alloc(u8, base.len);
+        defer a.free(dest_base);
+        var dest_idx: [test_specs.len][]u8 = undefined;
+        var dest_pool: [test_specs.len][]u8 = undefined;
+        for (ref_views, 0..) |v, i| {
+            dest_idx[i] = try a.alloc(u8, v.index_bytes.len);
+            dest_pool[i] = try a.alloc(u8, v.pooled_bytes.len);
+        }
+        defer freeLayerBufs(a, &dest_idx, &dest_pool);
+        try t.expect(try sss.restoreInto(true, enc_ref, id, &test_specs, dest_base, &dest_idx, &dest_pool));
+        for (dec.layers, ref_views, 0..) |got, want, i| {
+            try t.expectEqualSlices(u8, want.index_bytes, got.index_bytes);
+            try t.expectEqualSlices(u8, want.pooled_bytes, got.pooled_bytes);
+            try t.expectEqualSlices(u8, want.index_bytes, dest_idx[i]);
+            try t.expectEqualSlices(u8, want.pooled_bytes, dest_pool[i]);
+        }
+    }
+    const q4: sss.LayerSpec = .{ .layer_index = 0, .index_heads = 1, .index_dim = 128, .index_budget = 512, .index_ratio = 4 };
+    const ctx_1m: u32 = 1_048_576;
+    try t.expectEqual(@as(u64, 3_355_443_200), 10 * ((try q4.expectedIndexBytes(ctx_1m)) + (try q4.expectedPooledBytes(ctx_1m))));
+    try t.expectEqual(@as(u64, 681_574_400), 10 * ((try q4.expectedPooledBytes(ctx_1m)) + (try q4.compactRawRingBytes(4096))));
+    try t.expectEqual(@as(u64, 0), try q4.expectedCompactIndexTailBytes(ctx_1m));
+    try t.expectEqual(@as(u64, 768), try q4.expectedCompactIndexTailBytes(ctx_1m + 3));
+}
+
+test "Qwen4 SSD sparse state: compact tail-only fails closed on flag, length, overflow, and TF_QSA_COMPACT_RAW" {
+    const a = t.allocator;
+    const tokens: u32 = 10;
+    const base = try makeBaseImage(a, 128);
+    defer a.free(base);
+    var raw_layers: [test_specs.len][]u8 = undefined;
+    for (test_specs, 0..) |spec, i| raw_layers[i] = try makeLayerIndexBf16(a, spec.layer_index, tokens, spec.index_dim);
+    defer for (raw_layers) |buf| a.free(buf);
+    const full = try buildAccumulated(a, &raw_layers, tokens, &.{tokens});
+    defer freeAccs(a, full);
+    const comp = try buildAccumulatedMode(a, &raw_layers, tokens, &.{tokens}, true);
+    defer freeAccs(a, comp);
+    var fviews: [test_specs.len]sss.LayerState = undefined;
+    var cviews: [test_specs.len]sss.LayerState = undefined;
+    for (full, comp, 0..) |*f, *c, i| {
+        fviews[i] = f.view();
+        cviews[i] = c.view();
+    }
+    const id = makeIdentity(tokens, 16);
+    const cflags = sss.flag_has_pooled | sss.flag_compact_tail_only;
+    try t.expectError(error.CompactTailRequiresPooled, sss.encodeImage(a, true, base, id, &.{}, sss.flag_compact_tail_only));
+    try t.expectError(error.CompactTailRequiresPooled, sss.encodeImage(a, true, base, id, &cviews, sss.flag_compact_tail_only));
+    try t.expectError(error.LengthMismatch, sss.encodeImage(a, true, base, id, &fviews, cflags));
+    try t.expectError(error.LengthMismatch, sss.encodeImage(a, true, base, id, &cviews, sss.flag_has_pooled));
+    const good = try sss.encodeImage(a, true, base, id, &cviews, cflags);
+    defer a.free(good);
+    const forged = try a.dupe(u8, good);
+    defer a.free(forged);
+    std.mem.writeInt(u32, forged[base.len + 12 ..][0..4], sss.flag_compact_tail_only, .little);
+    resignSection(forged, base.len);
+    try t.expectError(error.CompactTailRequiresPooled, sss.decodeImage(a, true, forged, id, &test_specs));
+    const bad_tail = try a.dupe(u8, good);
+    defer a.free(bad_tail);
+    bad_tail[base.len + sss.header_bytes + test_specs.len * sss.layer_desc_bytes] ^= 0x01;
+    const dest_base = try a.alloc(u8, base.len);
+    defer a.free(dest_base);
+    @memset(dest_base, 0xcd);
+    var dest_idx: [test_specs.len][]u8 = undefined;
+    var dest_pool: [test_specs.len][]u8 = undefined;
+    for (cviews, 0..) |v, i| {
+        dest_idx[i] = try a.alloc(u8, v.index_bytes.len);
+        dest_pool[i] = try a.alloc(u8, v.pooled_bytes.len);
+        @memset(dest_idx[i], 0xcd);
+        @memset(dest_pool[i], 0xcd);
+    }
+    defer freeLayerBufs(a, &dest_idx, &dest_pool);
+    try t.expectError(error.SectionCrcMismatch, sss.restoreInto(true, bad_tail, id, &test_specs, dest_base, &dest_idx, &dest_pool));
+    for (dest_base) |b| try t.expectEqual(@as(u8, 0xcd), b);
+    const huge: sss.LayerSpec = .{ .layer_index = 0, .index_heads = 1, .index_dim = std.math.maxInt(u32), .index_budget = 8, .index_ratio = 8 };
+    try t.expectError(error.DimensionOverflow, huge.expectedCompactIndexTailBytes(7));
+    try t.expectError(error.DimensionOverflow, huge.compactRawRingBytes(std.math.maxInt(u32)));
+    const CompactFixture = struct {
+        raw: ?[]const u8,
+        pub fn get(f: @This(), key: []const u8) ?[]const u8 {
+            return if (std.mem.eql(u8, key, sss.compact_raw_env_name)) f.raw else null;
+        }
+    };
+    try t.expect(!env.rule(sss.compact_raw_env_name).blank_default);
+    try t.expect(!(try sss.parseCompactRawFlag(null)) and !(try sss.parseCompactRawFlag("0")) and (try sss.parseCompactRawFlag("1")));
+    try t.expect((try sss.liveCompactRawRefusalFrom(a, null)) == null and (try sss.liveCompactRawRefusalFrom(a, "0")) == null);
+    const live_why = (try sss.liveCompactRawRefusalFrom(a, "1")).?;
+    defer a.free(live_why);
+    try t.expect(std.mem.indexOf(u8, live_why, sss.compact_raw_env_name) != null);
+    for ([_][]const u8{ "", " ", "2", "true", "on", " 1", "1 " }) |raw| {
+        try t.expectError(error.InvalidEnvironment, sss.parseCompactRawFlag(raw));
+        try t.expectError(error.InvalidEnvironment, env.parse(sss.compact_raw_env_name, raw));
+        for ([_]env.Flags{ .{ .cuda = true }, .{ .metal = true } }) |flags| {
+            const why = (try env.refusal(a, CompactFixture{ .raw = raw }, flags)).?;
+            defer a.free(why);
+            try t.expect(std.mem.indexOf(u8, why, sss.compact_raw_env_name) != null);
         }
     }
 }

@@ -3,6 +3,7 @@ const std = @import("std");
 const env = @import("sys").environment;
 
 pub const env_name = "TF_QWEN4_SSD_SPARSE_STATE";
+pub const compact_raw_env_name = "TF_QSA_COMPACT_RAW";
 pub const header_magic: [8]u8 = "TFQ4SS01".*;
 pub const trailer_magic: [8]u8 = "TFQ4SE01".*;
 pub const format_version: u32 = 1;
@@ -13,7 +14,8 @@ pub const max_layers: u32 = 512;
 
 pub const flag_has_pooled: u32 = 1 << 0;
 pub const flag_chunked_assembly: u32 = 1 << 1;
-pub const known_flags_mask: u32 = flag_has_pooled | flag_chunked_assembly;
+pub const flag_compact_tail_only: u32 = 1 << 2;
+pub const known_flags_mask: u32 = flag_has_pooled | flag_chunked_assembly | flag_compact_tail_only;
 
 pub const QuantPack = enum(u32) {
     bf16 = 1,
@@ -39,6 +41,7 @@ pub const Error = error{
     CorruptTrailerMagic,
     UnsupportedVersion,
     UnknownFlags,
+    CompactTailRequiresPooled,
     NonZeroReserved,
     TruncatedImage,
     LengthMismatch,
@@ -76,6 +79,20 @@ pub const LayerSpec = struct {
     pub fn expectedIndexBytes(self: LayerSpec, token_pos: u32) Error!u64 {
         try self.validate();
         const elems = std.math.mul(u64, token_pos, self.index_dim) catch return error.DimensionOverflow;
+        return std.math.mul(u64, elems, 2) catch return error.DimensionOverflow;
+    }
+
+    pub fn expectedCompactIndexTailBytes(self: LayerSpec, token_pos: u32) Error!u64 {
+        try self.validate();
+        const tail: u64 = @as(u64, token_pos) % @as(u64, self.index_ratio);
+        const elems = std.math.mul(u64, tail, self.index_dim) catch return error.DimensionOverflow;
+        return std.math.mul(u64, elems, 2) catch return error.DimensionOverflow;
+    }
+
+    pub fn compactRawRingBytes(self: LayerSpec, active_window_rows: u32) Error!u64 {
+        try self.validate();
+        const rows: u64 = @max(active_window_rows, 4096);
+        const elems = std.math.mul(u64, rows, self.index_dim) catch return error.DimensionOverflow;
         return std.math.mul(u64, elems, 2) catch return error.DimensionOverflow;
     }
 
@@ -168,13 +185,22 @@ pub fn parseFlag(raw: ?[]const u8) Error!bool {
     return error.InvalidEnvironment;
 }
 
+const sparse_live_msg = env_name ++ "=1 is refused on live Qwen4 serving until GPU SSD sparse-state persistence is wired; unset or set 0";
+const compact_live_msg = compact_raw_env_name ++ "=1 is refused on live Qwen4 serving until GPU raw ring-buffer wiring lands; unset or set 0";
+
+/// Parses TF_QSA_COMPACT_RAW strictly: unset or "0" is false, "1" is true, anything else fails closed.
+pub fn parseCompactRawFlag(raw: ?[]const u8) Error!bool {
+    return parseFlag(raw);
+}
+
+fn liveRefusalFor(a: std.mem.Allocator, name: []const u8, raw: ?[]const u8, msg: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    const enabled = parseFlag(raw) catch return try env.describe(a, name, raw.?);
+    return if (enabled) try a.dupe(u8, msg) else null;
+}
+
 /// Fail-closed refusal message for unwired live GPU serving boundaries; null when unset or "0".
 pub fn liveRefusalFrom(a: std.mem.Allocator, raw: ?[]const u8) std.mem.Allocator.Error!?[]const u8 {
-    const enabled = parseFlag(raw) catch {
-        return try env.describe(a, env_name, raw.?);
-    };
-    if (!enabled) return null;
-    return try a.dupe(u8, env_name ++ "=1 is refused on live Qwen4 serving until GPU SSD sparse-state persistence is wired; unset or set 0");
+    return liveRefusalFor(a, env_name, raw, sparse_live_msg);
 }
 
 /// Process-environment check for live CUDA/Metal Qwen4 serving boundaries.
@@ -184,12 +210,31 @@ pub fn liveRefusalProcess(a: std.mem.Allocator) std.mem.Allocator.Error!?[]const
 
 /// Allocation-free process-environment check for native host admission.
 pub fn liveRefusalStatic() ?[]const u8 {
-    const raw = env.rawText(env_name);
-    const enabled = parseFlag(raw) catch {
-        return env_name ++ " must be 0 or 1 (unset defaults to 0)";
-    };
-    if (!enabled) return null;
-    return env_name ++ "=1 is refused on live Qwen4 serving until GPU SSD sparse-state persistence is wired; unset or set 0";
+    const enabled = parseFlag(env.rawText(env_name)) catch return env_name ++ " must be 0 or 1 (unset defaults to 0)";
+    return if (enabled) sparse_live_msg else null;
+}
+
+/// Fail-closed refusal message for unwired live GPU TF_QSA_COMPACT_RAW serving; null when unset or "0".
+pub fn liveCompactRawRefusalFrom(a: std.mem.Allocator, raw: ?[]const u8) std.mem.Allocator.Error!?[]const u8 {
+    return liveRefusalFor(a, compact_raw_env_name, raw, compact_live_msg);
+}
+
+/// Process-environment check for live CUDA/Metal TF_QSA_COMPACT_RAW serving.
+pub fn liveCompactRawRefusalProcess(a: std.mem.Allocator) std.mem.Allocator.Error!?[]const u8 {
+    return liveCompactRawRefusalFrom(a, env.rawText(compact_raw_env_name));
+}
+
+/// Allocation-free process-environment check for TF_QSA_COMPACT_RAW admission.
+pub fn liveCompactRawRefusalStatic() ?[]const u8 {
+    const enabled = parseFlag(env.rawText(compact_raw_env_name)) catch return compact_raw_env_name ++ " must be 0 or 1 (unset defaults to 0)";
+    return if (enabled) compact_live_msg else null;
+}
+
+fn expectedLayerPayload(spec: LayerSpec, token_pos: u32, flags: u32) Error!struct { idx: u64, pool: u64 } {
+    const compact = (flags & flag_compact_tail_only) != 0;
+    const idx = if (compact) try spec.expectedCompactIndexTailBytes(token_pos) else try spec.expectedIndexBytes(token_pos);
+    const pool = if ((flags & flag_has_pooled) != 0) try spec.expectedPooledBytes(token_pos) else 0;
+    return .{ .idx = idx, .pool = pool };
 }
 
 fn crc32(bytes: []const u8) u32 {
@@ -232,6 +277,7 @@ pub fn encodeImage(
     }
     try id.validate();
     if (flags & ~known_flags_mask != 0) return error.UnknownFlags;
+    if ((flags & flag_compact_tail_only) != 0 and (flags & flag_has_pooled) == 0) return error.CompactTailRequiresPooled;
     if (layers.len > max_layers) return error.LayerCountMismatch;
 
     const desc_table_bytes = std.math.mul(u64, layers.len, layer_desc_bytes) catch return error.DimensionOverflow;
@@ -239,11 +285,10 @@ pub fn encodeImage(
     for (layers, 0..) |layer, i| {
         try layer.spec.validate();
         if (i > 0 and layer.spec.layer_index <= layers[i - 1].spec.layer_index) return error.UnsortedLayerIndex;
-        const want_idx = try layer.spec.expectedIndexBytes(id.token_pos);
-        const want_pool = if ((flags & flag_has_pooled) != 0) try layer.spec.expectedPooledBytes(id.token_pos) else 0;
-        if (layer.index_bytes.len != want_idx or layer.pooled_bytes.len != want_pool) return error.LengthMismatch;
-        payload_bytes = std.math.add(u64, payload_bytes, want_idx) catch return error.DimensionOverflow;
-        payload_bytes = std.math.add(u64, payload_bytes, want_pool) catch return error.DimensionOverflow;
+        const want = try expectedLayerPayload(layer.spec, id.token_pos, flags);
+        if (layer.index_bytes.len != want.idx or layer.pooled_bytes.len != want.pool) return error.LengthMismatch;
+        payload_bytes = std.math.add(u64, payload_bytes, want.idx) catch return error.DimensionOverflow;
+        payload_bytes = std.math.add(u64, payload_bytes, want.pool) catch return error.DimensionOverflow;
     }
 
     const sparse_payload_bytes = std.math.add(u64, desc_table_bytes, payload_bytes) catch return error.DimensionOverflow;
@@ -348,6 +393,7 @@ fn verifySection(
     if (readU32(hdr, 8) != format_version) return error.UnsupportedVersion;
     const flags = readU32(hdr, 12);
     if (flags & ~known_flags_mask != 0) return error.UnknownFlags;
+    if ((flags & flag_compact_tail_only) != 0 and (flags & flag_has_pooled) == 0) return error.CompactTailRequiresPooled;
 
     const stored_crc = readU32(tr, 32);
     if (crc32(sec_body) != stored_crc) return error.SectionCrcMismatch;
@@ -406,9 +452,8 @@ fn verifySection(
         {
             return error.LayerGeometryMismatch;
         }
-        const want_idx = try want.expectedIndexBytes(token_pos);
-        const want_pool = if ((flags & flag_has_pooled) != 0) try want.expectedPooledBytes(token_pos) else 0;
-        if (idx_len != want_idx or pool_len != want_pool) return error.LengthMismatch;
+        const want_pay = try expectedLayerPayload(want, token_pos, flags);
+        if (idx_len != want_pay.idx or pool_len != want_pay.pool) return error.LengthMismatch;
 
         const layer_total = std.math.add(u64, idx_len, pool_len) catch return error.DimensionOverflow;
         const next_off = std.math.add(u64, pay_off, layer_total) catch return error.DimensionOverflow;
