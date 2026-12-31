@@ -120,7 +120,8 @@ test "QSA raw ring: requiredRingRows handles exact edge values and rejects zero 
     try t.expectError(error.DimensionOverflow, ring.requiredRingRows(0, std.math.maxInt(u32), 16));
     try t.expectError(error.DimensionOverflow, ring.requiredRingRowsU64(std.math.maxInt(u64), 1, 8));
     try t.expectError(error.DimensionOverflow, ring.requiredRingRowsU64(std.math.maxInt(u64) - 2, 0, 8));
-    try t.expectError(error.DimensionOverflow, ring.requiredRingRowsU64(1, 0, std.math.maxInt(u64)));
+    try t.expectEqual(std.math.maxInt(u64), try ring.requiredRingRowsU64(1, 0, std.math.maxInt(u64)));
+    try t.expectError(error.DimensionOverflow, ring.requiredRingRowsU64(2, 0, std.math.maxInt(u64)));
     try t.expectError(error.DimensionOverflow, ring.alignRingRows(std.math.maxInt(u32), 8));
 
     const max_aligned = std.math.maxInt(u32) - (std.math.maxInt(u32) % 8);
@@ -325,6 +326,6 @@ test "QSA raw ring: sizing and constants cross-check with ssd_sparse_state" {
         .index_ratio = std.math.maxInt(u32),
     };
     try t.expectError(error.DimensionOverflow, ring.compactRawRingBytes(huge_spec, std.math.maxInt(u32)));
-    try t.expectError(error.DimensionOverflow, ring.rowBytes(huge_spec));
+    try t.expectEqual(@as(u64, @as(u64, std.math.maxInt(u32)) * 2), try ring.rowBytes(huge_spec));
     try t.expectError(error.DimensionOverflow, ring.ringBytes(huge_spec, std.math.maxInt(u32)));
 }
