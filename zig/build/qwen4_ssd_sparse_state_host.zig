@@ -1,4 +1,4 @@
-//! Host test step for opt-in Qwen4 sparse-index state persistence in exact SSD prompt cache images.
+//! Host test step for opt-in Qwen4 sparse-index state persistence and compact QSA raw ring planning.
 const std = @import("std");
 
 pub fn steps(b: *std.Build, parent: *std.Build.Step) void {
@@ -7,8 +7,15 @@ pub fn steps(b: *std.Build, parent: *std.Build.Step) void {
         .target = b.graph.host,
         .optimize = .ReleaseSafe,
     });
+    const ring_suite = b.createModule(.{
+        .root_source_file = b.path("zig/src/families/qwen4/qsa_raw_ring_test.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
     const run = b.addRunArtifact(b.addTest(.{ .root_module = suite }));
-    const step = b.step("test-qwen4-ssd-sparse-state-host", "Opt-in Qwen4 sparse-index SSD prompt image round-trip, faults, mutations, and env refusals");
+    const run_ring = b.addRunArtifact(b.addTest(.{ .root_module = ring_suite }));
+    const step = b.step("test-qwen4-ssd-sparse-state-host", "Opt-in Qwen4 sparse-index SSD prompt image round-trip, raw ring contract, faults, and env refusals");
     step.dependOn(&run.step);
+    step.dependOn(&run_ring.step);
     parent.dependOn(step);
 }
