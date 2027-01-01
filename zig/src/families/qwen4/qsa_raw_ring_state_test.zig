@@ -257,7 +257,8 @@ test "CompactRawRingState: cross-ring transfers 128->256->128 and 4096->8192->40
         const seg_c_len = @as(usize, cfg.tokens_c) * s1.row_bytes;
         try feedRepeatingChunks(a, &s2, &acc, raw[seg_c_off..][0..seg_c_len], cfg.tokens_c, 13);
         try expectMatchesAccum(&s2, &acc);
-        try expectWindowMatchesHistory(&s2, raw, total - cfg.small_rows, total);
+        const win_start = @max(p2.logical_start, total - cfg.small_rows);
+        try expectWindowMatchesHistory(&s2, raw, win_start, total);
     }
 }
 
